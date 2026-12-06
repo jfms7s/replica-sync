@@ -4,7 +4,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 import type { RunView } from '../api';
 
-vi.mock('../api', () => ({ api: { emptyRun: vi.fn().mockResolvedValue(undefined), openPath: vi.fn() } }));
+vi.mock('../api', () => ({
+  api: { emptyRun: vi.fn().mockResolvedValue(undefined), openPath: vi.fn(), helpBundle: vi.fn().mockResolvedValue({ opened: true, folder: 'help/x' }) },
+}));
 import { api } from '../api';
 import Result from './Result';
 
@@ -86,5 +88,14 @@ describe('Result', () => {
     const stopped: RunView = { ...run, report: { ...run.report, stopped: { code: 'internal' } } };
     render(<I18nProvider lang="en"><Result run={stopped} pairName="Photos" navigate={vi.fn()} /></I18nProvider>);
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Sync stopped');
+  });
+
+  it('Get help asks first, then makes the help folder', async () => {
+    render(<I18nProvider lang="en"><Result run={run} pairName="Photos" navigate={vi.fn()} /></I18nProvider>);
+    await userEvent.click(screen.getByRole('button', { name: 'Get help' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('It contains the names of your folders and files');
+    expect(api.helpBundle).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Make the folder' }));
+    expect(api.helpBundle).toHaveBeenCalledTimes(1);
   });
 });

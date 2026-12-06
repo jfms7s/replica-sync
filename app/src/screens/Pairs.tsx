@@ -6,6 +6,7 @@ import {
   backupAge, backupAgeDays, DEFAULT_BACKUP_AGE, formatDate, formatRelativeDays, type BackupAge, type BackupAgeThresholds,
 } from '../format';
 import { useT } from '../i18n';
+import GetHelp from '../components/GetHelp';
 import Modal from '../components/Modal';
 import { errorText, isAppError } from '../reasons';
 
@@ -110,6 +111,7 @@ export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: 
       <header className="row spread">
         <h1>{t('pairs.title')}</h1>
         <div className="row">
+          <GetHelp />
           <button onClick={() => navigate({ name: 'settings' })}>{t('pairs.settings')}</button>
           <button className="primary" onClick={() => navigate({ name: 'editor', pair: null })}>{t('pairs.add')}</button>
         </div>

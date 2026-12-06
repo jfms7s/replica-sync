@@ -165,6 +165,7 @@ pub fn run() {
             commands::open_logs_folder,
             commands::open_path,
             commands::open_data_folder,
+            commands::help_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running replica-sync");

@@ -3037,6 +3037,7 @@ dependencies = [
  "chrono",
  "dunce",
  "filetime",
+ "libc",
  "replica-sync-core",
  "serde",
  "serde_json",

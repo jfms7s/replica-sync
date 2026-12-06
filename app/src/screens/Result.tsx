@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Navigate } from '../App';
 import { api, type RunView } from '../api';
+import GetHelp from '../components/GetHelp';
 import Modal from '../components/Modal';
 import { useT } from '../i18n';
 import { errorText, failText, stopText } from '../reasons';
@@ -58,6 +59,7 @@ export default function Result({ run, pairName, navigate }: { run: RunView; pair
       <div className="bar">
         <div className="row">
           {run.logPath && <button onClick={() => void api.openPath(run.logPath!)}>{t('result.openLog')}</button>}
+          <GetHelp />
         </div>
         <div className="row">
           {report.stopped ? (

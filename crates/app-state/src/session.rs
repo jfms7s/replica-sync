@@ -705,6 +705,19 @@ impl Session {
         Ok(())
     }
 
+    /// The open preview as [`save_preview`](Self::save_preview) writes it;
+    /// `None` when no preview is open.
+    pub fn preview_plan_text(&self) -> Option<String> {
+        self.current
+            .as_ref()
+            .map(|c| runlog::render_plan(&c.prepared.plan, &c.selection))
+    }
+
+    /// The saved pairs, as loaded (a format 1 store already migrated).
+    pub fn pairs(&self) -> &[Pair] {
+        &self.store.pairs
+    }
+
     pub fn begin_apply(&mut self, volumes: &dyn Volumes) -> Result<ApplyJob, AppError> {
         self.ensure_idle()?;
         let c = self.current()?;
