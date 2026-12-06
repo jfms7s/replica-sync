@@ -48,3 +48,15 @@ pub fn write(root: &Path, rel: &str, content: &[u8]) {
     fs::write(&p, content).unwrap();
     filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
 }
+
+/// Makes `link` a directory junction to `target` (no admin rights needed).
+#[cfg(windows)]
+pub fn junction(link: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "mklink /J failed");
+}

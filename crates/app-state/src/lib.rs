@@ -3,6 +3,7 @@
 
 pub mod codes;
 pub mod error;
+pub mod help;
 pub mod paths;
 pub mod progress;
 pub mod session;
