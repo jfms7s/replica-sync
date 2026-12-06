@@ -165,6 +165,8 @@ export const api = {
   emptyRun: (id: string, replica: number | undefined, run: string) => invoke<void>('empty_run', { id, replica, run }),
   openLogsFolder: () => invoke<void>('open_logs_folder'),
   openDataFolder: () => invoke<void>('open_data_folder'),
+  /** Writes a support bundle in the app data folder and shows it in the file manager. */
+  helpBundle: () => invoke<void>('help_bundle'),
   openPath: (path: string) => invoke<void>('open_path', { path }),
 };
 

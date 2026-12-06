@@ -7,6 +7,7 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 ### Added
 - Backup age on the Pairs screen: each card (or, with two backup disks, each disk) gets a coloured edge and a badge, "Up to date", "Due" or "Overdue", and the last-sync line reads "Last sync 23 days ago (12 Sep 2026, 14:03)". A backup is due after 7 days and overdue after 30; both are in Settings. A pair that never synced stays neutral.
 - Once per launch, the Pairs screen offers to sync the stalest due backup whose source and backup drives are both connected ("Your Photos backup is 23 days old and the backup drive is connected. Sync now?"), naming how many others are also due. "Sync now" starts the scan as the card's Sync does; "Not now" hides it until the app is restarted. Nothing syncs without pressing a button.
+- A "Get help" button on the Pairs, Result and Broken screens. After a dialog that says what is included and that it holds folder and file names but never file contents, it writes a folder `help/replica-sync-help-<date>` in the app data folder and opens it: the 5 newest run logs, `pairs.json` and `settings.json` as they are on disk (even when damaged), the open preview's plan, and an `about.txt` with the app version, the system and each pair's drives by label (connected, free space; no paths). Links and other non-files are skipped and noted. On Linux the folder is private to the user. Only the newest 3 help folders are kept. Nothing is sent anywhere.
 
 ## 0.8.0 — 2026-11-04
 

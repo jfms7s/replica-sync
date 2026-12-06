@@ -6,7 +6,7 @@ import { I18nProvider } from '../i18n';
 import type { PairView, ReplicaView } from '../api';
 
 vi.mock('../api', () => ({
-  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn(), getSettings: vi.fn() },
+  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn(), getSettings: vi.fn(), helpBundle: vi.fn() },
   pickFolder: vi.fn(),
 }));
 import { api, pickFolder } from '../api';
@@ -41,6 +41,18 @@ describe('Pairs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getSettings).mockResolvedValue(settings());
+  });
+
+  it('Get help asks first, then makes the help folder', async () => {
+    vi.mocked(api.listPairs).mockResolvedValue([view()]);
+    vi.mocked(api.helpBundle).mockResolvedValue(undefined);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
+    await screen.findByText('Photos');
+    await userEvent.click(screen.getByRole('button', { name: 'Get help' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('It contains the names of your folders and files');
+    expect(api.helpBundle).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Make the folder' }));
+    expect(api.helpBundle).toHaveBeenCalledTimes(1);
   });
 
   it('shows the empty state', async () => {

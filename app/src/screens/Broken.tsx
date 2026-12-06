@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api';
+import GetHelp from '../components/GetHelp';
 import { useT } from '../i18n';
 import { errorText, isAppError } from '../reasons';
 
@@ -16,6 +17,7 @@ export default function Broken({ error }: { error: unknown }) {
       <p>{body}</p>
       <div className="row">
         <button onClick={() => { api.openDataFolder().catch((e) => setOpenError(errorText(tx, lang, e))); }}>{t('broken.openFolder')}</button>
+        <GetHelp />
       </div>
       {openError && <p className="error" role="alert">{openError}</p>}
     </main>
