@@ -1,0 +1,144 @@
+name: mutation
+# Mutation testing (cargo-mutants) of crates/core, crates/app-state and crates/cli.
+# Settings, scope and exclusions: .cargo/mutants.toml; the README's "Mutation testing"
+# section says how to read the report. Never a required check.
+#
+# Jobs:
+#   mutation-diff  pull_request only: mutants in the lines the PR touches
+#                  (`cargo mutants --in-diff`), report-only
+#   mutation       schedule and workflow_dispatch: every mutant, then fails if the score
+#                  is below THRESHOLD
+# Score = (caught + timeout) / (caught + timeout + missed) x 100, rounded to one decimal;
+# unviable mutants are left out. Both jobs upload mutants.out as `mutation-report`.
+on:
+  schedule:
+    - cron: "47 3 * * 2"
+  workflow_dispatch:
+  pull_request:
+    # The mutated sources and what decides how they build or are mutated.
+    # Keep in sync with the diff job's pathspec and .cargo/mutants.toml's exclude_globs.
+    paths:
+      - crates/core/src/**
+      - "!crates/core/src/runlog.rs"
+      - "!crates/core/src/verify.rs"
+      - "!crates/core/src/pairs.rs"
+      - "!crates/core/src/volume/**"
+      - crates/app-state/src/**
+      - crates/cli/src/**
+      - crates/core/Cargo.toml
+      - crates/app-state/Cargo.toml
+      - crates/cli/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/mutants.toml
+      - .github/workflows/mutation.yml
+
+permissions:
+  contents: read
+
+# One run per event and ref at a time. A new push to a PR replaces the run in progress;
+# a manual run never cancels a scheduled one.
+concurrency:
+  group: mutation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Two mutants at a time, each built with two jobs: keeps RAM in bounds.
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutation-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+      # Report-only: survivors, a failed build or the step timeout never fail the PR.
+      # A diff that touches no Rust source (or no mutable line) exits 0 with no mutants.
+      - name: Mutants in the PR diff (report-only)
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          git diff "origin/$BASE...HEAD" > "$RUNNER_TEMP/pr.diff"
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" -j 2
+      # cargo-mutants exits 0 before reading .cargo/mutants.toml when the diff has no Rust
+      # source, so a PR that only changes the config would go unchecked. A broken config is
+      # not a mutant result: this step fails the job.
+      - name: Validate the mutants config (no mutated Rust source in the diff)
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          # Keep in sync with the paths above and .cargo/mutants.toml's exclude_globs.
+          changed="$(git diff --name-only --diff-filter=AMR "origin/$BASE...HEAD" -- \
+            ':(glob)crates/core/src/**/*.rs' \
+            ':(glob)crates/app-state/src/**/*.rs' \
+            ':(glob)crates/cli/src/**/*.rs' \
+            ':(exclude)crates/core/src/runlog.rs' \
+            ':(exclude)crates/core/src/verify.rs' \
+            ':(exclude)crates/core/src/pairs.rs' \
+            ':(glob,exclude)crates/core/src/volume/**')"
+          if [ -z "$changed" ]; then
+            cargo mutants --list > /dev/null
+          fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutants.out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  mutation:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # The full run takes about 43 minutes locally with -j 2.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+      # cargo-mutants exits 2 when a mutant is missed and 3 when one timed out; both are
+      # normal results that the score check judges. Anything else (usage, a failing
+      # baseline, an internal error) fails the step.
+      - name: All mutants
+        run: |
+          status=0
+          cargo mutants -j 2 || status=$?
+          case "$status" in
+            0 | 2 | 3) ;;
+            *) echo "::error::cargo mutants exited $status"; exit "$status" ;;
+          esac
+      # Zero tested mutants (caught + timeout + missed = 0) scores 0 and fails any threshold above 0, on purpose.
+      # THRESHOLD is the baseline floor minus 5 (README "Mutation testing"); raise it as the score improves.
+      - name: Mutation score against the threshold
+        env:
+          THRESHOLD: "79"
+        run: |
+          jq -e --argjson t "$THRESHOLD" '
+            ((.caught + .timeout) / ([.caught + .timeout + .missed, 1] | max) * 100) as $s
+            | ($s * 10 | round / 10) as $s | "mutation score \($s) (threshold \($t))" | debug | $s >= $t' \
+            mutants.out/outcomes.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutants.out/
+          if-no-files-found: ignore
+          retention-days: 14
