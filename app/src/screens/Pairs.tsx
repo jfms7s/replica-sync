@@ -1,22 +1,78 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Navigate } from '../App';
 import { api, pickFolder, type PairView, type ReplicaView, type SideKind } from '../api';
 import { diskName } from '../disks';
-import { formatDate } from '../format';
+import {
+  backupAge, backupAgeDays, DEFAULT_BACKUP_AGE, formatDate, formatRelativeDays, type BackupAge, type BackupAgeThresholds,
+} from '../format';
 import { useT } from '../i18n';
 import Modal from '../components/Modal';
 import { errorText, isAppError } from '../reasons';
 
-export default function Pairs({ navigate }: { navigate: Navigate }) {
+/** Whether the launch banner was already decided; kept in `App` because `Pairs` remounts on every return. */
+export interface NudgeState { shown: boolean; markShown: () => void }
+
+/** A backup the launch banner offers to sync, and how many others are also due. */
+interface Nudge { view: PairView; replica: ReplicaView; days: number; more: number }
+
+/** The stalest due (stale or old) backup whose source and backup drives are both connected. */
+function pickNudge(pairs: PairView[], ages: BackupAgeThresholds, now: Date): Nudge | null {
+  const due: Omit<Nudge, 'more'>[] = [];
+  for (const view of pairs) {
+    if (!view.sourceConnected) continue;
+    for (const replica of view.replicas) {
+      if (!replica.connected || !replica.lastSync) continue;
+      const age = backupAge(replica.lastSync.at, now, ages);
+      const days = backupAgeDays(replica.lastSync.at, now);
+      if ((age === 'stale' || age === 'old') && days !== null) due.push({ view, replica, days });
+    }
+  }
+  if (due.length === 0) return null;
+  const oldest = due.reduce((a, b) => (b.days > a.days ? b : a));
+  return { ...oldest, more: due.length - 1 };
+}
+
+const BADGE: Record<Exclude<BackupAge, 'never'>, 'pairs.age.fresh' | 'pairs.age.stale' | 'pairs.age.old'> = {
+  fresh: 'pairs.age.fresh', stale: 'pairs.age.stale', old: 'pairs.age.old',
+};
+
+export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: NudgeState }) {
   const { t, tx, lang } = useT();
   const [pairs, setPairs] = useState<PairView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Until the settings are read, cards stay neutral and the banner waits.
+  const [ages, setAges] = useState<BackupAgeThresholds | null>(null);
+  const [banner, setBanner] = useState<Nudge | null>(null);
+  // Ages are counted from when the list was read, so a render never changes them.
+  const [now, setNow] = useState(() => new Date());
 
   const load = useCallback(() => {
     // A later success clears an earlier error (a re-link that failed, then worked).
-    api.listPairs().then((ps) => { setPairs(ps); setError(null); }).catch((e) => setError(errorText(tx, lang, e)));
+    api.listPairs().then((ps) => { setNow(new Date()); setPairs(ps); setError(null); }).catch((e) => setError(errorText(tx, lang, e)));
   }, [tx, lang]);
   useEffect(load, [load]);
+
+  useEffect(() => {
+    api.getSettings()
+      .then((v) => setAges({ stale: v.settings.staleAfterDays, old: v.settings.oldAfterDays }))
+      // Unreadable settings keep the built-in thresholds; worth a log line, not an error.
+      .catch((e) => { console.error('settings', e); setAges(DEFAULT_BACKUP_AGE); });
+  }, []);
+
+  // Once per launch: decided on the first list with the thresholds known, then never again
+  // until the app restarts, whether a banner was shown or not.
+  const decided = useRef(false);
+  useEffect(() => {
+    if (decided.current || nudge.shown || pairs === null || ages === null) return;
+    decided.current = true;
+    nudge.markShown();
+    setBanner(pickNudge(pairs, ages, now));
+  }, [pairs, ages, nudge, now]);
+
+  const syncNow = (v: PairView, replica: number) => navigate({
+    name: 'scanning', pairId: v.pair.id, pairName: v.pair.name,
+    ...(v.replicas.length > 1 ? { replica } : {}),
+  });
 
   // A folder on the other side's drive: asked like a new pair, then retried.
   const [sameVolume, setSameVolume] = useState<{ id: string; side: SideKind; disk: number; folder: string } | null>(null);
@@ -59,6 +115,20 @@ export default function Pairs({ navigate }: { navigate: Navigate }) {
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
+      {banner && (
+        <div className="warn row spread" role="status">
+          <span>
+            {banner.view.replicas.length > 1
+              ? t('pairs.nudgeDisk', { name: banner.view.pair.name, disk: diskName(t, banner.replica.index), days: banner.days })
+              : t('pairs.nudge', { name: banner.view.pair.name, days: banner.days })}
+            {banner.more === 1 ? t('pairs.nudgeMoreOne') : banner.more > 1 ? t('pairs.nudgeMore', { count: banner.more }) : null}
+          </span>
+          <span className="row">
+            <button onClick={() => setBanner(null)}>{t('pairs.nudgeLater')}</button>
+            <button className="primary" onClick={() => syncNow(banner.view, banner.replica.index)}>{t('pairs.nudgeSync')}</button>
+          </span>
+        </div>
+      )}
       {pairs === null ? (
         <p className="muted">{t('common.loading')}</p>
       ) : pairs.length === 0 ? (
@@ -71,16 +141,32 @@ export default function Pairs({ navigate }: { navigate: Navigate }) {
             const rotating = v.replicas.length > 1;
             const ok = v.sourceConnected && connected.length > 0;
             const first = v.replicas[0];
-            const lastSyncText = (r: ReplicaView) => (r.lastSync
-              ? t('pairs.lastSync', { date: formatDate(lang, r.lastSync.at), applied: r.lastSync.applied, failed: r.lastSync.failed })
-                + (r.lastSync.stopped ? t('pairs.incomplete') : '')
-              : t('pairs.neverSynced'));
+            const lastSyncText = (r: ReplicaView) => {
+              if (!r.lastSync) return t('pairs.neverSynced');
+              const days = backupAgeDays(r.lastSync.at, now);
+              return t('pairs.lastSync', {
+                ago: days === null ? '' : formatRelativeDays(lang, days),
+                date: formatDate(lang, r.lastSync.at), applied: r.lastSync.applied, failed: r.lastSync.failed,
+              }) + (r.lastSync.stopped ? t('pairs.incomplete') : '');
+            };
+            // A stopped run still counts: it is what last_sync records.
+            const ageOf = (r: ReplicaView): BackupAge => (ages === null ? 'never' : backupAge(r.lastSync?.at, now, ages));
+            const ageClass = (r: ReplicaView) => { const a = ageOf(r); return a === 'never' ? undefined : `age-${a}`; };
+            const lastSyncLine = (r: ReplicaView) => {
+              const a = ageOf(r);
+              return (
+                <span className="row">
+                  {a !== 'never' && <span className={`badge ${a}`}>{t(BADGE[a])}</span>}
+                  <span className="muted">{lastSyncText(r)}</span>
+                </span>
+              );
+            };
             const toTrash = (r: ReplicaView) => navigate({
               name: 'trash', pairId: pair.id, pairName: pair.name, replica: r.index,
               diskName: rotating ? t('trash.disk', { disk: diskName(t, r.index), label: r.side.label }) : undefined,
             });
             return (
-              <article className="panel" key={pair.id}>
+              <article className={rotating ? 'panel' : ['panel', ageClass(first)].filter(Boolean).join(' ')} key={pair.id}>
                 <div className="row spread">
                   <h2>{pair.name}</h2>
                   <div className="row">
@@ -118,7 +204,7 @@ export default function Pairs({ navigate }: { navigate: Navigate }) {
                     <p className="muted">{pair.source.label} › {pair.source.rel_path || '/'}</p>
                     <ul className="disks">
                       {v.replicas.map((r) => (
-                        <li key={r.index}>
+                        <li key={r.index} className={ageClass(r)}>
                           <span className="row">
                             <span>
                               {t('pairs.diskLine', { disk: diskName(t, r.index), label: r.side.label, path: r.side.rel_path || '/' })}
@@ -131,7 +217,7 @@ export default function Pairs({ navigate }: { navigate: Navigate }) {
                               </button>
                             )}
                           </span>
-                          <span className="muted">{lastSyncText(r)}</span>
+                          {lastSyncLine(r)}
                         </li>
                       ))}
                     </ul>
@@ -145,7 +231,7 @@ export default function Pairs({ navigate }: { navigate: Navigate }) {
                     </p>
                     {!v.sourceConnected && <p className="warn">{t('pairs.notConnected', { label: pair.source.label })}</p>}
                     {!first.connected && <p className="warn">{t('pairs.notConnected', { label: first.side.label })}</p>}
-                    <p className="muted">{lastSyncText(first)}</p>
+                    {lastSyncLine(first)}
                   </>
                 )}
               </article>

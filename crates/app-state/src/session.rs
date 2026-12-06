@@ -4,7 +4,7 @@
 
 use crate::error::AppError;
 use crate::paths::AppPaths;
-use crate::settings::Settings;
+use crate::settings::{MAX_BACKUP_AGE_DAYS, Settings};
 use crate::tree::{ChildrenPage, FindPage, PlanTree, SortOrder};
 use replica_sync_core::execute::{
     Control, DRIVE_CHECK_EVERY, DriveCheck, ExecContext, Progress, RunReport, execute,
@@ -299,6 +299,7 @@ impl Session {
 
     pub fn set_settings(&mut self, settings: Settings) -> Result<(), AppError> {
         check_trash_days(settings.default_trash_days)?;
+        check_backup_age(settings.stale_after_days, settings.old_after_days)?;
         settings.save(&self.paths.settings_file())?;
         self.settings = settings;
         Ok(())
@@ -972,6 +973,14 @@ pub const MAX_TRASH_DAYS: u32 = 36_500;
 fn check_trash_days(days: u32) -> Result<(), AppError> {
     if days == 0 || days > MAX_TRASH_DAYS {
         return Err(AppError::new("pair.badTrashDays").with("max", MAX_TRASH_DAYS));
+    }
+    Ok(())
+}
+
+/// `1 <= stale < old <= MAX_BACKUP_AGE_DAYS`: due must come before overdue.
+fn check_backup_age(stale: u32, old: u32) -> Result<(), AppError> {
+    if stale == 0 || stale >= old || old > MAX_BACKUP_AGE_DAYS {
+        return Err(AppError::new("settings.badBackupAge").with("max", MAX_BACKUP_AGE_DAYS));
     }
     Ok(())
 }
@@ -1929,6 +1938,26 @@ mod tests {
         );
         assert_eq!(w.s.settings().default_trash_days, 30);
         assert!(!w.s.paths().settings_file().exists());
+    }
+
+    #[test]
+    fn backup_age_thresholds_must_be_ordered_and_in_range() {
+        let mut w = world();
+        let with = |stale, old| Settings {
+            stale_after_days: stale,
+            old_after_days: old,
+            ..Settings::default()
+        };
+        for (stale, old) in [(0, 30), (7, 7), (30, 7), (7, MAX_BACKUP_AGE_DAYS + 1)] {
+            let e = w.s.set_settings(with(stale, old)).unwrap_err();
+            assert_eq!(e.code, "settings.badBackupAge", "{stale}/{old}");
+            assert_eq!(e.params["max"], MAX_BACKUP_AGE_DAYS.to_string());
+        }
+        assert!(!w.s.paths().settings_file().exists());
+        w.s.set_settings(with(1, MAX_BACKUP_AGE_DAYS)).unwrap();
+        w.s.set_settings(with(10, 45)).unwrap();
+        assert_eq!(w.s.settings().stale_after_days, 10);
+        assert_eq!(w.s.settings().old_after_days, 45);
     }
 
     #[test]

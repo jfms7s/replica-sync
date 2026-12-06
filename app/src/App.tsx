@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, type PairView, type PreviewSummary, type RunView } from './api';
 import { I18nProvider, type Lang } from './i18n';
 import Applying from './screens/Applying';
 import Broken from './screens/Broken';
 import CloseGuard from './screens/CloseGuard';
-import Pairs from './screens/Pairs';
+import Pairs, { type NudgeState } from './screens/Pairs';
 import PairEditor from './screens/PairEditor';
 import Preview from './screens/Preview';
 import Result from './screens/Result';
@@ -31,6 +31,9 @@ export default function App() {
   // Wrapped so any rejection, even `null`, counts as broken.
   const [broken, setBroken] = useState<{ error: unknown } | null>(null);
   const [ready, setReady] = useState(false);
+  // The launch banner on Pairs shows at most once per launch; Pairs remounts on every return.
+  const [nudgeShown, setNudgeShown] = useState(false);
+  const nudge = useMemo<NudgeState>(() => ({ shown: nudgeShown, markShown: () => setNudgeShown(true) }), [nudgeShown]);
 
   useEffect(() => {
     // Unreadable settings keep the built-in language; worth a log line, not a screen.
@@ -48,16 +51,18 @@ export default function App() {
   if (!ready) return null;
   return (
     <I18nProvider lang={lang}>
-      {broken ? <Broken error={broken.error} /> : <Current screen={screen} navigate={setScreen} onLanguage={setLang} />}
+      {broken ? <Broken error={broken.error} /> : <Current screen={screen} navigate={setScreen} onLanguage={setLang} nudge={nudge} />}
       <CloseGuard />
     </I18nProvider>
   );
 }
 
-function Current({ screen, navigate, onLanguage }: { screen: Screen; navigate: Navigate; onLanguage: (l: Lang) => void }) {
+function Current({ screen, navigate, onLanguage, nudge }: {
+  screen: Screen; navigate: Navigate; onLanguage: (l: Lang) => void; nudge: NudgeState;
+}) {
   switch (screen.name) {
     case 'pairs':
-      return <Pairs navigate={navigate} />;
+      return <Pairs navigate={navigate} nudge={nudge} />;
     case 'editor':
       return <PairEditor pair={screen.pair} navigate={navigate} />;
     case 'settings':

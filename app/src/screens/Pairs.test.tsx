@@ -6,7 +6,7 @@ import { I18nProvider } from '../i18n';
 import type { PairView, ReplicaView } from '../api';
 
 vi.mock('../api', () => ({
-  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn() },
+  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn(), getSettings: vi.fn() },
   pickFolder: vi.fn(),
 }));
 import { api, pickFolder } from '../api';
@@ -24,15 +24,28 @@ const view = (over: Partial<PairView> = {}, replicas: ReplicaView[] = [disk(0)])
   },
   sourceConnected: true, replicas, dueReplica: 0, ...over,
 });
+const DAY = 24 * 60 * 60 * 1000;
+/** A last sync `days` days (plus an hour) before now. */
+const syncedAgo = (days: number, applied = 5) => ({
+  at: new Date(Date.now() - days * DAY - 60 * 60 * 1000).toISOString(), applied, failed: 0, stopped: false,
+});
+const settings = (staleAfterDays = 7, oldAfterDays = 30) => ({
+  settings: { language: 'en' as const, defaultTrashDays: 30, staleAfterDays, oldAfterDays }, resolvedLanguage: 'en' as const,
+});
+/** The launch banner was already decided: keeps the older tests about the cards alone. */
+const seen = { shown: true, markShown: () => {} };
 const home = disk(0, { side: { volume_id: 'b', rel_path: 'Backup', label: 'HOME' } });
 const relative = disk(1, { side: { volume_id: 'c', rel_path: 'Backup', label: 'RELATIVE' } });
 
 describe('Pairs', () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getSettings).mockResolvedValue(settings());
+  });
 
   it('shows the empty state', async () => {
     vi.mocked(api.listPairs).mockResolvedValue([]);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     expect(await screen.findByText(/Add your first pair/)).toBeInTheDocument();
   });
 
@@ -40,7 +53,7 @@ describe('Pairs', () => {
     vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { connected: false })])]);
     vi.mocked(pickFolder).mockResolvedValue('/media/usb/Backup');
     vi.mocked(api.relink).mockResolvedValue(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     expect(within(card).getByText('⚠ USB not connected')).toBeInTheDocument();
     expect(within(card).getByRole('button', { name: 'Sync' })).toBeDisabled();
@@ -55,7 +68,7 @@ describe('Pairs', () => {
     vi.mocked(api.relink)
       .mockRejectedValueOnce({ code: 'pair.sameVolume', params: {} })
       .mockResolvedValueOnce(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     await userEvent.click(within(card).getByRole('button', { name: 'Re-link drive' }));
     expect(api.relink).toHaveBeenLastCalledWith('p1', 'Replica', '/home/me/Backup', false);
@@ -69,7 +82,7 @@ describe('Pairs', () => {
     vi.mocked(api.listPairs).mockResolvedValue([view({ sourceConnected: false }, [disk(0, { connected: false })])]);
     vi.mocked(pickFolder).mockResolvedValue('/media/x');
     vi.mocked(api.relink).mockResolvedValue(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     expect(within(card).queryByRole('button', { name: 'Re-link drive' })).not.toBeInTheDocument();
     await userEvent.click(within(card).getByRole('button', { name: 'Re-link source drive' }));
@@ -83,7 +96,7 @@ describe('Pairs', () => {
   it('starts a scan from Sync', async () => {
     vi.mocked(api.listPairs).mockResolvedValue([view()]);
     const navigate = vi.fn();
-    render(<I18nProvider lang="pt-PT"><Pairs navigate={navigate} /></I18nProvider>);
+    render(<I18nProvider lang="pt-PT"><Pairs navigate={navigate} nudge={seen} /></I18nProvider>);
     await userEvent.click(await screen.findByRole('button', { name: 'Sincronizar' }));
     expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p1', pairName: 'Photos' });
   });
@@ -92,7 +105,7 @@ describe('Pairs', () => {
     const v = view();
     v.replicas[0].lastSync = { at: '2026-10-07T10:00:00Z', applied: 3, failed: 0, stopped: true };
     vi.mocked(api.listPairs).mockResolvedValue([v]);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     expect(await screen.findByText(/3 applied, 0 failed · incomplete$/)).toBeInTheDocument();
   });
 
@@ -100,7 +113,7 @@ describe('Pairs', () => {
     vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { connected: false })])]);
     vi.mocked(pickFolder).mockRejectedValueOnce({ code: 'io', params: { detail: 'no dialog' } }).mockResolvedValueOnce('/x');
     vi.mocked(api.relink).mockResolvedValue(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     await userEvent.click(within(card).getByRole('button', { name: 'Re-link drive' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('no dialog');
@@ -113,7 +126,7 @@ describe('Pairs', () => {
     vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { connected: false })])]);
     vi.mocked(pickFolder).mockResolvedValue('/x');
     vi.mocked(api.relink).mockRejectedValueOnce({ code: 'drive.notConnected', params: { label: 'USB' } }).mockResolvedValueOnce(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     await userEvent.click(within(card).getByRole('button', { name: 'Re-link drive' }));
     expect(await screen.findByRole('alert')).toBeInTheDocument();
@@ -125,7 +138,7 @@ describe('Pairs', () => {
     vi.mocked(api.listPairs).mockResolvedValue([view({ sourceConnected: false })]);
     vi.mocked(pickFolder).mockResolvedValue('/media/int/Photos');
     vi.mocked(api.relink).mockResolvedValue(view().pair);
-    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     const card = (await screen.findByText('Photos')).closest('article')!;
     await userEvent.click(within(card).getByRole('button', { name: 'Re-link drive' }));
     expect(pickFolder).toHaveBeenCalledWith('Choose the source folder on Internal');
@@ -139,7 +152,7 @@ describe('Pairs', () => {
       const a = { ...home, connected: false, lastSync: lastSync('2026-10-01T10:00:00Z', 7) };
       const b = { ...relative, lastSync: null };
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 1 }, [a, b])]);
-      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
       const card = (await screen.findByText('Photos')).closest('article')!;
       const [rowA, rowB] = within(card).getAllByRole('listitem');
       expect(rowA).toHaveTextContent('Disk A: HOME › Backup · away');
@@ -153,18 +166,18 @@ describe('Pairs', () => {
     it('names the due disk on the Sync button and starts the scan for the disk the button names', async () => {
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 1 }, [home, relative])]);
       const navigate = vi.fn();
-      render(<I18nProvider lang="en"><Pairs navigate={navigate} /></I18nProvider>);
+      render(<I18nProvider lang="en"><Pairs navigate={navigate} nudge={seen} /></I18nProvider>);
       await userEvent.click(await screen.findByRole('button', { name: 'Sync to Disk B' }));
       expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p1', pairName: 'Photos', replica: 1 });
     });
 
     it('syncs to the disk that is plugged in, and warns only when none is', async () => {
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 1 }, [{ ...home, connected: false }, relative])]);
-      const { unmount } = render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+      const { unmount } = render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
       expect(await screen.findByRole('button', { name: 'Sync to Disk B' })).toBeEnabled();
       unmount();
       vi.mocked(api.listPairs).mockResolvedValue([view({}, [{ ...home, connected: false }, { ...relative, connected: false }])]);
-      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
       expect(await screen.findByRole('button', { name: /^Sync to / })).toBeDisabled();
       expect(screen.getByText(/None of the backup disks is connected/)).toBeInTheDocument();
     });
@@ -172,7 +185,7 @@ describe('Pairs', () => {
     it('opens the trash of the disk that is plugged in', async () => {
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 1 }, [{ ...home, connected: false }, relative])]);
       const navigate = vi.fn();
-      render(<I18nProvider lang="en"><Pairs navigate={navigate} /></I18nProvider>);
+      render(<I18nProvider lang="en"><Pairs navigate={navigate} nudge={seen} /></I18nProvider>);
       expect(screen.queryByRole('button', { name: 'Trash (Disk A)' })).not.toBeInTheDocument();
       await userEvent.click(await screen.findByRole('button', { name: 'Trash (Disk B)' }));
       expect(navigate).toHaveBeenCalledWith({
@@ -184,12 +197,143 @@ describe('Pairs', () => {
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 0 }, [home, { ...relative, connected: false }])]);
       vi.mocked(pickFolder).mockResolvedValue('/media/rel/Backup');
       vi.mocked(api.relinkReplica).mockResolvedValue(view().pair);
-      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} /></I18nProvider>);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
       await userEvent.click(await screen.findByRole('button', { name: 'Re-link Disk B' }));
       expect(pickFolder).toHaveBeenCalledWith('Choose the backup folder on RELATIVE');
       expect(api.relinkReplica).toHaveBeenCalledWith('p1', 1, '/media/rel/Backup', false);
       expect(api.relink).not.toHaveBeenCalled();
       expect(screen.queryByRole('button', { name: 'Re-link Disk A' })).not.toBeInTheDocument();
+    });
+  });
+
+  describe('backup age', () => {
+    const nudge = () => ({ shown: false, markShown: vi.fn() });
+
+    it('colours each card by its backup age and shows the relative and the exact date', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([
+        view({ pair: { ...view().pair, id: 'a', name: 'Fresh' } }, [disk(0, { lastSync: syncedAgo(3) })]),
+        view({ pair: { ...view().pair, id: 'b', name: 'Soon' } }, [disk(0, { lastSync: syncedAgo(10) })]),
+        view({ pair: { ...view().pair, id: 'c', name: 'Old' } }, [disk(0, { lastSync: syncedAgo(40) })]),
+        view({ pair: { ...view().pair, id: 'd', name: 'New' } }, [disk(0)]),
+      ]);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
+      const card = async (name: string) => (await screen.findByRole('heading', { name })).closest('article')!;
+      expect(await card('Fresh')).toHaveClass('age-fresh');
+      expect(within(await card('Fresh')).getByText('Up to date')).toBeInTheDocument();
+      expect(within(await card('Fresh')).getByText(/^Last sync 3 days ago \(.+\): 5 applied, 0 failed$/)).toBeInTheDocument();
+      expect(await card('Soon')).toHaveClass('age-stale');
+      expect(within(await card('Soon')).getByText('Due')).toHaveClass('badge');
+      expect(await card('Old')).toHaveClass('age-old');
+      expect(within(await card('Old')).getByText('Overdue')).toBeInTheDocument();
+      const fresh = await card('New');
+      expect(fresh.className).not.toMatch(/age-/);
+      expect(within(fresh).getByText('Never synced')).toBeInTheDocument();
+      expect(within(fresh).queryByText(/Up to date|Due|Overdue/)).not.toBeInTheDocument();
+    });
+
+    it('uses the thresholds from Settings', async () => {
+      vi.mocked(api.getSettings).mockResolvedValue(settings(14, 60));
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { lastSync: syncedAgo(10) })])]);
+      const n = nudge();
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={n} /></I18nProvider>);
+      expect(await screen.findByText('Up to date')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Photos' }).closest('article')).toHaveClass('age-fresh');
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+    });
+
+    it('offers to sync a pair synced 23 days ago whose drives are both connected, once', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { lastSync: syncedAgo(23) })])]);
+      const n = nudge();
+      const navigate = vi.fn();
+      render(<I18nProvider lang="en"><Pairs navigate={navigate} nudge={n} /></I18nProvider>);
+      expect(await screen.findByText('Your Photos backup is 23 days old and the backup drive is connected. Sync now?'))
+        .toBeInTheDocument();
+      expect(n.markShown).toHaveBeenCalledTimes(1);
+      await userEvent.click(screen.getByRole('button', { name: 'Sync now' }));
+      expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p1', pairName: 'Photos' });
+    });
+
+    it('does not offer it when the backup drive is not connected, or the source is not', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { connected: false, lastSync: syncedAgo(23) })])]);
+      const { unmount } = render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText('Due')).toBeInTheDocument();
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+      unmount();
+      vi.mocked(api.listPairs).mockResolvedValue([view({ sourceConnected: false }, [disk(0, { lastSync: syncedAgo(23) })])]);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText('Due')).toBeInTheDocument();
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+    });
+
+    it('does not offer it for a fresh or never-synced pair', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([
+        view({}, [disk(0, { lastSync: syncedAgo(6) })]),
+        view({ pair: { ...view().pair, id: 'p2', name: 'Docs' } }, [disk(0)]),
+      ]);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText('Up to date')).toBeInTheDocument();
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+    });
+
+    it('Not now hides it, and it does not come back once shown this launch', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { lastSync: syncedAgo(23) })])]);
+      const n = nudge();
+      const { unmount } = render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={n} /></I18nProvider>);
+      expect(await screen.findByText(/Sync now\?/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Not now' }));
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+      unmount();
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={{ shown: true, markShown: n.markShown }} /></I18nProvider>);
+      expect(await screen.findByText('Due')).toBeInTheDocument();
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+      expect(n.markShown).toHaveBeenCalledTimes(1);
+    });
+
+    it('names the oldest of several due backups and counts the others', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([
+        view({}, [disk(0, { lastSync: syncedAgo(9) })]),
+        view({ pair: { ...view().pair, id: 'p2', name: 'Docs' } }, [disk(0, { lastSync: syncedAgo(41) })]),
+        view({ pair: { ...view().pair, id: 'p3', name: 'Music' } }, [disk(0, { lastSync: syncedAgo(12) })]),
+      ]);
+      const navigate = vi.fn();
+      render(<I18nProvider lang="en"><Pairs navigate={navigate} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText(
+        'Your Docs backup is 41 days old and the backup drive is connected. Sync now? 2 other backups are also due.',
+      )).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Sync now' }));
+      expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p2', pairName: 'Docs' });
+    });
+
+    it('with two backup disks, shows the age per disk and offers the stalest connected one', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 0 }, [
+        { ...home, lastSync: syncedAgo(2) },
+        { ...relative, lastSync: syncedAgo(35) },
+      ])]);
+      const navigate = vi.fn();
+      render(<I18nProvider lang="en"><Pairs navigate={navigate} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText(
+        'Your Photos backup on Disk B is 35 days old and Disk B is connected. Sync now?',
+      )).toBeInTheDocument();
+      const card = screen.getByRole('heading', { name: 'Photos' }).closest('article')!;
+      const [rowA, rowB] = within(card).getAllByRole('listitem');
+      expect(rowA).toHaveClass('age-fresh');
+      expect(rowA).toHaveTextContent('Up to date');
+      expect(rowB).toHaveClass('age-old');
+      expect(rowB).toHaveTextContent('Overdue');
+      await userEvent.click(screen.getByRole('button', { name: 'Sync now' }));
+      expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p1', pairName: 'Photos', replica: 1 });
+    });
+
+    it('with two backup disks, skips a stale disk that is away', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 0 }, [
+        { ...home, lastSync: syncedAgo(10) },
+        { ...relative, connected: false, lastSync: syncedAgo(50) },
+      ])]);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText(
+        'Your Photos backup on Disk A is 10 days old and Disk A is connected. Sync now?',
+      )).toBeInTheDocument();
+      expect(screen.queryByText(/other backup/)).not.toBeInTheDocument();
     });
   });
 });

@@ -24,6 +24,43 @@ export function formatDate(lang: Lang, iso: string): string {
   return new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(d);
 }
 
+export type BackupAge = 'never' | 'fresh' | 'stale' | 'old';
+export interface BackupAgeThresholds { stale: number; old: number }
+
+/** Used until the settings are read, or when they cannot be; Rust has the same defaults. */
+export const DEFAULT_BACKUP_AGE: BackupAgeThresholds = { stale: 7, old: 30 };
+/** The largest threshold accepted (about ten years); Rust refuses more too. */
+export const MAX_BACKUP_AGE_DAYS = 3650;
+
+/** Two typed thresholds, or null unless both are whole numbers with `1 <= stale < old <= MAX_BACKUP_AGE_DAYS`. */
+export function parseBackupAge(staleText: string, oldText: string): BackupAgeThresholds | null {
+  const whole = (text: string) => (text.trim() !== '' && Number.isInteger(Number(text)) ? Number(text) : null);
+  const stale = whole(staleText);
+  const old = whole(oldText);
+  return stale !== null && old !== null && stale >= 1 && stale < old && old <= MAX_BACKUP_AGE_DAYS ? { stale, old } : null;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Whole days since `lastSyncAt` (rounded down; a future date counts as 0), or null when unreadable. */
+export function backupAgeDays(lastSyncAt: string, now: Date): number | null {
+  const at = new Date(lastSyncAt).getTime();
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.floor((now.getTime() - at) / DAY_MS));
+}
+
+/** How old a backup is: exactly `stale` days is stale, exactly `old` days is old. */
+export function backupAge(lastSyncAt: string | undefined, now: Date, t: BackupAgeThresholds): BackupAge {
+  const days = lastSyncAt === undefined ? null : backupAgeDays(lastSyncAt, now);
+  if (days === null) return 'never';
+  return days >= t.old ? 'old' : days >= t.stale ? 'stale' : 'fresh';
+}
+
+/** "today", "yesterday", "23 days ago" in the given language. */
+export function formatRelativeDays(lang: Lang, days: number): string {
+  return new Intl.RelativeTimeFormat(lang, { numeric: 'auto' }).format(-days, 'day');
+}
+
 /** A file's modified time (nanoseconds since the epoch) as a date, e.g. "12 Mar 2026". */
 export function formatDay(lang: Lang, mtimeNs: number): string {
   const ms = mtimeNs / 1e6;

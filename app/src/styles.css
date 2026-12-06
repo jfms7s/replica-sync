@@ -3,6 +3,8 @@
   --accent: #2b6cb0; --accent-text: #ffffff; --warn-bg: #fff4d6; --warn-text: #7a5600;
   --create: #17692c; --create-bg: #d6f5dd; --update: #1f4fa3; --update-bg: #dce9ff;
   --move: #6a2fa8; --move-bg: #efe0ff; --delete: #a32020; --delete-bg: #ffdcdc;
+  --age-fresh: #17692c; --age-fresh-bg: #d6f5dd; --age-stale: #9a6a00; --age-stale-bg: #fff4d6;
+  --age-old: #a32020; --age-old-bg: #ffdcdc;
   font-family: system-ui, "Segoe UI", sans-serif; font-size: 14px; color: var(--text); background: var(--bg);
 }
 @media (prefers-color-scheme: dark) {
@@ -11,6 +13,8 @@
     --accent: #5b9be0; --warn-bg: #3d3312; --warn-text: #f3d48a;
     --create: #7fd895; --create-bg: #1d3a24; --update: #8fb6ff; --update-bg: #1f2d48;
     --move: #c9a2f5; --move-bg: #33244a; --delete: #ff9b9b; --delete-bg: #4a2222;
+    --age-fresh: #7fd895; --age-fresh-bg: #1d3a24; --age-stale: #f3d48a; --age-stale-bg: #3d3312;
+    --age-old: #ff9b9b; --age-old-bg: #4a2222;
   }
 }
 * { box-sizing: border-box; }
@@ -28,12 +32,20 @@ input, select, textarea { font: inherit; padding: 6px 8px; border-radius: 6px; b
 label { display: flex; flex-direction: column; gap: 4px; }
 .warn { background: var(--warn-bg); color: var(--warn-text); padding: 8px 10px; border-radius: 6px; }
 .error { color: var(--delete); }
+/* Backup age (Pairs): a coloured left edge on the card or disk row, plus a text badge. */
+.age-fresh { border-left: 4px solid var(--age-fresh); }
+.age-stale { border-left: 4px solid var(--age-stale); }
+.age-old { border-left: 4px solid var(--age-old); }
+.disks li.age-fresh, .disks li.age-stale, .disks li.age-old { padding-left: 8px; }
 .badge { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 12px; font-weight: 600; }
 .badge.create, .badge.mkDir { background: var(--create-bg); color: var(--create); }
 .badge.update { background: var(--update-bg); color: var(--update); }
 .badge.move { background: var(--move-bg); color: var(--move); }
 .badge.delete, .badge.rmDir { background: var(--delete-bg); color: var(--delete); }
 .badge.skipped { background: var(--line); color: var(--muted); }
+.badge.fresh { background: var(--age-fresh-bg); color: var(--age-fresh); }
+.badge.stale { background: var(--age-stale-bg); color: var(--warn-text); }
+.badge.old { background: var(--age-old-bg); color: var(--age-old); }
 .find { display: flex; flex-direction: column; gap: 6px; }
 .find-results { list-style: none; margin: 0; padding: 0; max-height: 30vh; overflow: auto; font-size: 13px; }
 .find-results li { padding: 2px 4px; }
