@@ -210,6 +210,11 @@ fn stamp_order(text: &str) -> Option<(chrono::NaiveDateTime, u32)> {
 /// Copies the [`BUNDLE_LOGS`] newest run logs (by the stamp in their names)
 /// into `to`. Entries of `logs/` that are not regular files are noted.
 fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>) -> io::Result<()> {
+    // A linked logs folder could lead anywhere: not followed.
+    if fs::symlink_metadata(logs).is_ok_and(|md| !md.file_type().is_dir()) {
+        notes.push("skipped logs: not a regular folder".into());
+        return Ok(());
+    }
     let entries = match fs::read_dir(logs) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -714,6 +719,26 @@ mod tests {
             a.contains("skipped logs/Photos-2026-10-09_120000.log: not a regular file"),
             "{a}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_logs_folder_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let w = world();
+        let outside = w.t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Photos-2026-10-01_120000.log"), MARKER).unwrap();
+        fs::remove_dir(w.logs()).unwrap();
+        symlink(&outside, w.logs()).unwrap();
+
+        let bundle = write_bundle(&w.paths, None, &w.v, "1.0.0", now()).unwrap();
+
+        assert_eq!(
+            files_in(&bundle),
+            ["about.txt"].into_iter().map(String::from).collect()
+        );
+        assert!(about(&bundle).contains("skipped logs: not a regular folder"));
     }
 
     #[cfg(unix)]
