@@ -324,6 +324,45 @@ describe('Pairs', () => {
       expect(navigate).toHaveBeenCalledWith({ name: 'scanning', pairId: 'p1', pairName: 'Photos', replica: 1 });
     });
 
+    it.each([
+      ['en', 1, 'Your Photos backup is 1 day old and the backup drive is connected. Sync now?'],
+      ['en', 2, 'Your Photos backup is 2 days old and the backup drive is connected. Sync now?'],
+      ['pt-PT', 1, 'A cópia de Photos tem 1 dia e o disco da cópia está ligado. Sincronizar agora?'],
+      ['pt-PT', 2, 'A cópia de Photos tem 2 dias e o disco da cópia está ligado. Sincronizar agora?'],
+    ] as const)('in %s, says a backup %i day(s) old in the singular or the plural', async (lang, days, text) => {
+      vi.mocked(api.getSettings).mockResolvedValue(settings(1, 30));
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [disk(0, { lastSync: syncedAgo(days) })])]);
+      render(<I18nProvider lang={lang}><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText(text)).toBeInTheDocument();
+    });
+
+    it.each([
+      ['en', 1, 'Your Photos backup on Disk A is 1 day old and Disk A is connected. Sync now?'],
+      ['en', 2, 'Your Photos backup on Disk A is 2 days old and Disk A is connected. Sync now?'],
+      ['pt-PT', 1, 'A cópia de Photos no Disco A tem 1 dia e o Disco A está ligado. Sincronizar agora?'],
+      ['pt-PT', 2, 'A cópia de Photos no Disco A tem 2 dias e o Disco A está ligado. Sincronizar agora?'],
+    ] as const)('in %s, with two backup disks, says a backup %i day(s) old in the singular or the plural', async (lang, days, text) => {
+      vi.mocked(api.getSettings).mockResolvedValue(settings(1, 30));
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [
+        { ...home, lastSync: syncedAgo(days) },
+        { ...relative, connected: false },
+      ])]);
+      render(<I18nProvider lang={lang}><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      expect(await screen.findByText(text)).toBeInTheDocument();
+    });
+
+    it('shows a last sync with an unreadable date without a date, no badge and no banner', async () => {
+      vi.mocked(api.listPairs).mockResolvedValue([view({}, [
+        disk(0, { lastSync: { at: 'not a date', applied: 5, failed: 1, stopped: false } }),
+      ])]);
+      render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={nudge()} /></I18nProvider>);
+      const card = (await screen.findByRole('heading', { name: 'Photos' })).closest('article')!;
+      expect(await within(card).findByText('Last sync: 5 applied, 1 failed')).toBeInTheDocument();
+      expect(card).not.toHaveTextContent(/not a date|Invalid Date|Up to date|Due|Overdue/);
+      expect(card.className).not.toMatch(/age-/);
+      expect(screen.queryByText(/Sync now\?/)).not.toBeInTheDocument();
+    });
+
     it('with two backup disks, skips a stale disk that is away', async () => {
       vi.mocked(api.listPairs).mockResolvedValue([view({ dueReplica: 0 }, [
         { ...home, lastSync: syncedAgo(10) },

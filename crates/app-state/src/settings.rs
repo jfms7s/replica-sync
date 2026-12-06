@@ -47,6 +47,11 @@ impl Default for Settings {
     }
 }
 
+/// `1 <= stale < old <= MAX_BACKUP_AGE_DAYS`: due must come before overdue.
+pub fn backup_age_is_valid(stale: u32, old: u32) -> bool {
+    stale >= 1 && stale < old && old <= MAX_BACKUP_AGE_DAYS
+}
+
 /// The OS language, e.g. "pt-PT" or "en-US".
 pub fn os_locale() -> Option<String> {
     sys_locale::get_locale()
@@ -54,11 +59,18 @@ pub fn os_locale() -> Option<String> {
 
 impl Settings {
     /// Settings are not precious: a missing or damaged file gives the defaults.
+    /// Backup ages that `set_settings` would refuse (e.g. a hand-edited file)
+    /// fall back to the defaults, so a later save of the rest still works.
     pub fn load(path: &Path) -> Settings {
-        fs::read_to_string(path)
+        let mut s: Settings = fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !backup_age_is_valid(s.stale_after_days, s.old_after_days) {
+            s.stale_after_days = DEFAULT_STALE_AFTER_DAYS;
+            s.old_after_days = DEFAULT_OLD_AFTER_DAYS;
+        }
+        s
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -140,5 +152,28 @@ mod tests {
         assert_eq!(s.default_trash_days, 14);
         assert_eq!(s.stale_after_days, 7);
         assert_eq!(s.old_after_days, 30);
+    }
+
+    #[test]
+    fn invalid_backup_ages_load_as_the_defaults_and_keep_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("settings.json");
+        for (stale, old) in [(30, 7), (10, 10), (0, 30), (7, MAX_BACKUP_AGE_DAYS + 1)] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"language":"pt-PT","defaultTrashDays":14,"staleAfterDays":{stale},"oldAfterDays":{old}}}"#
+                ),
+            )
+            .unwrap();
+            let s = Settings::load(&path);
+            assert_eq!(s.language, Language::PtPt, "{stale}/{old}");
+            assert_eq!(s.default_trash_days, 14, "{stale}/{old}");
+            assert_eq!(
+                (s.stale_after_days, s.old_after_days),
+                (DEFAULT_STALE_AFTER_DAYS, DEFAULT_OLD_AFTER_DAYS),
+                "{stale}/{old}"
+            );
+        }
     }
 }

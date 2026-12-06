@@ -119,8 +119,10 @@ export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: 
         <div className="warn row spread" role="status">
           <span>
             {banner.view.replicas.length > 1
-              ? t('pairs.nudgeDisk', { name: banner.view.pair.name, disk: diskName(t, banner.replica.index), days: banner.days })
-              : t('pairs.nudge', { name: banner.view.pair.name, days: banner.days })}
+              ? t(banner.days === 1 ? 'pairs.nudgeDiskOneDay' : 'pairs.nudgeDisk', {
+                name: banner.view.pair.name, disk: diskName(t, banner.replica.index), days: banner.days,
+              })
+              : t(banner.days === 1 ? 'pairs.nudgeOneDay' : 'pairs.nudge', { name: banner.view.pair.name, days: banner.days })}
             {banner.more === 1 ? t('pairs.nudgeMoreOne') : banner.more > 1 ? t('pairs.nudgeMore', { count: banner.more }) : null}
           </span>
           <span className="row">
@@ -144,10 +146,12 @@ export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: 
             const lastSyncText = (r: ReplicaView) => {
               if (!r.lastSync) return t('pairs.neverSynced');
               const days = backupAgeDays(r.lastSync.at, now);
-              return t('pairs.lastSync', {
-                ago: days === null ? '' : formatRelativeDays(lang, days),
-                date: formatDate(lang, r.lastSync.at), applied: r.lastSync.applied, failed: r.lastSync.failed,
-              }) + (r.lastSync.stopped ? t('pairs.incomplete') : '');
+              const { applied, failed } = r.lastSync;
+              // An unreadable date shows no date at all rather than the raw text.
+              return (days === null
+                ? t('pairs.lastSyncUndated', { applied, failed })
+                : t('pairs.lastSync', { ago: formatRelativeDays(lang, days), date: formatDate(lang, r.lastSync.at), applied, failed })
+              ) + (r.lastSync.stopped ? t('pairs.incomplete') : '');
             };
             // A stopped run still counts: it is what last_sync records.
             const ageOf = (r: ReplicaView): BackupAge => (ages === null ? 'never' : backupAge(r.lastSync?.at, now, ages));

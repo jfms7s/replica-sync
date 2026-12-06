@@ -4,7 +4,7 @@
 
 use crate::error::AppError;
 use crate::paths::AppPaths;
-use crate::settings::{MAX_BACKUP_AGE_DAYS, Settings};
+use crate::settings::{MAX_BACKUP_AGE_DAYS, Settings, backup_age_is_valid};
 use crate::tree::{ChildrenPage, FindPage, PlanTree, SortOrder};
 use replica_sync_core::execute::{
     Control, DRIVE_CHECK_EVERY, DriveCheck, ExecContext, Progress, RunReport, execute,
@@ -979,7 +979,7 @@ fn check_trash_days(days: u32) -> Result<(), AppError> {
 
 /// `1 <= stale < old <= MAX_BACKUP_AGE_DAYS`: due must come before overdue.
 fn check_backup_age(stale: u32, old: u32) -> Result<(), AppError> {
-    if stale == 0 || stale >= old || old > MAX_BACKUP_AGE_DAYS {
+    if !backup_age_is_valid(stale, old) {
         return Err(AppError::new("settings.badBackupAge").with("max", MAX_BACKUP_AGE_DAYS));
     }
     Ok(())
