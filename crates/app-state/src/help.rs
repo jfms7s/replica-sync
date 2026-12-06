@@ -6,14 +6,14 @@
 use crate::error::AppError;
 use crate::paths::AppPaths;
 use crate::session::Session;
-use replica_sync_core::pairs::Side;
+use replica_sync_core::pairs::{Pair, Side};
 use replica_sync_core::private;
 use replica_sync_core::runlog::human_bytes;
 use replica_sync_core::volume::{self, Volumes};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -23,6 +23,9 @@ pub const BUNDLE_LOGS: usize = 5;
 pub const KEEP_BUNDLES: usize = 3;
 
 const PREFIX: &str = "replica-sync-help-";
+/// A bundle being written. Not a bundle name, so pruning never counts or
+/// deletes one; it becomes a bundle only once it is complete.
+const PARTIAL_PREFIX: &str = ".partial-replica-sync-help-";
 const STAMP_FORMAT: &str = "%Y-%m-%d_%H%M%S";
 const STAMP_LEN: usize = "2026-10-07_120000".len();
 
@@ -31,18 +34,53 @@ pub fn help_dir(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("help")
 }
 
+/// What a bundle needs from the session, taken while it is locked so the
+/// file work runs without holding it: the open preview as text and the pairs.
+pub struct Snapshot {
+    plan: Option<String>,
+    pairs: Vec<Pair>,
+}
+
+impl Snapshot {
+    pub fn of(session: &Session) -> Snapshot {
+        Snapshot {
+            plan: session.preview_plan_text(),
+            pairs: session.pairs().to_vec(),
+        }
+    }
+}
+
+/// Opens a new file in the bundle for writing.
+type Create<'a> = &'a dyn Fn(&Path) -> io::Result<Box<dyn Write>>;
+
+fn create_private(path: &Path) -> io::Result<Box<dyn Write>> {
+    Ok(Box::new(private::create_new_file(path)?))
+}
+
 /// Writes a new bundle folder under [`help_dir`] and returns it, then deletes
 /// all but the newest [`KEEP_BUNDLES`]. Works without a session (the store
 /// could not be read): the store and settings are copied as bytes, never
 /// parsed. Only the app's own data folder is read, plus free-space queries
 /// on connected drives; a link or other non-file among the inputs is skipped
-/// and noted in `about.txt`.
+/// and noted in `about.txt`. The bundle is written under a partial name and
+/// renamed once complete, so a failed attempt leaves no bundle behind.
 pub fn write_bundle(
     paths: &AppPaths,
-    session: Option<&Session>,
+    session: Option<&Snapshot>,
     volumes: &dyn Volumes,
     app_version: &str,
     now: SystemTime,
+) -> Result<PathBuf, AppError> {
+    write_bundle_with(paths, session, volumes, app_version, now, &create_private)
+}
+
+fn write_bundle_with(
+    paths: &AppPaths,
+    session: Option<&Snapshot>,
+    volumes: &dyn Volumes,
+    app_version: &str,
+    now: SystemTime,
+    create: Create,
 ) -> Result<PathBuf, AppError> {
     let help = help_dir(paths);
     match fs::symlink_metadata(&help) {
@@ -56,45 +94,90 @@ pub fn write_bundle(
     let stamp = chrono::DateTime::<chrono::Local>::from(now)
         .format(STAMP_FORMAT)
         .to_string();
-    let bundle = create_bundle_dir(&help, &stamp)?;
+    let partial = create_partial_dir(&help, &stamp)?;
+    let done = fill_bundle(&partial, paths, session, volumes, app_version, now, create)
+        .and_then(|()| publish(&partial, &help, &stamp));
+    let bundle = match done {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&partial);
+            return Err(e.into());
+        }
+    };
+    let _ = prune_bundles(&help, &bundle);
+    Ok(bundle)
+}
 
+fn fill_bundle(
+    bundle: &Path,
+    paths: &AppPaths,
+    session: Option<&Snapshot>,
+    volumes: &dyn Volumes,
+    app_version: &str,
+    now: SystemTime,
+    create: Create,
+) -> io::Result<()> {
     let mut notes = Vec::new();
     copy_input(
         &paths.pairs_file(),
         &bundle.join("pairs.json"),
         "pairs.json",
         &mut notes,
+        create,
     )?;
     copy_input(
         &paths.settings_file(),
         &bundle.join("settings.json"),
         "settings.json",
         &mut notes,
+        create,
     )?;
-    copy_logs(&paths.logs_dir(), &bundle.join("logs"), &mut notes)?;
-    if let Some(plan) = session.and_then(Session::preview_plan_text) {
-        write_new(&bundle.join("plan.txt"), plan.as_bytes())?;
+    copy_logs(&paths.logs_dir(), &bundle.join("logs"), &mut notes, create)?;
+    if let Some(plan) = session.and_then(|s| s.plan.as_deref()) {
+        create(&bundle.join("plan.txt"))?.write_all(plan.as_bytes())?;
     }
     let about = about_text(session, volumes, app_version, now, &notes);
-    write_new(&bundle.join("about.txt"), about.as_bytes())?;
-
-    let _ = prune_bundles(&help, &bundle);
-    Ok(bundle)
+    create(&bundle.join("about.txt"))?.write_all(about.as_bytes())
 }
 
-/// `help/replica-sync-help-<stamp>`, or `-2`, `-3`, … when that is taken.
-fn create_bundle_dir(help: &Path, stamp: &str) -> io::Result<PathBuf> {
+/// `help/replica-sync-help-<stamp>`, or with `-n` for n >= 2.
+fn bundle_name(prefix: &str, stamp: &str, n: u32) -> String {
+    if n == 1 {
+        format!("{prefix}{stamp}")
+    } else {
+        format!("{prefix}{stamp}-{n}")
+    }
+}
+
+/// A new, empty partial folder in `help` (0700 on Unix).
+fn create_partial_dir(help: &Path, stamp: &str) -> io::Result<PathBuf> {
     let mut n = 1;
     loop {
-        let name = if n == 1 {
-            format!("{PREFIX}{stamp}")
-        } else {
-            format!("{PREFIX}{stamp}-{n}")
-        };
-        let dir = help.join(name);
+        let dir = help.join(bundle_name(PARTIAL_PREFIX, stamp, n));
         match create_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Renames the complete `partial` folder to `help/replica-sync-help-<stamp>`,
+/// or `-2`, `-3`, … when that is taken.
+fn publish(partial: &Path, help: &Path, stamp: &str) -> io::Result<PathBuf> {
+    let mut n = 1;
+    loop {
+        let dir = help.join(bundle_name(PREFIX, stamp, n));
+        n += 1;
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match fs::rename(partial, &dir) {
+            Ok(()) => return Ok(dir),
+            // Taken in between by another bundle.
+            Err(_) if fs::symlink_metadata(&dir).is_ok() => continue,
             Err(e) => return Err(e),
         }
     }
@@ -113,10 +196,6 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    private::create_new_file(path)?.write_all(bytes)
-}
-
 /// Why an input is not in the bundle, as `about.txt` lists it.
 enum Skip {
     NotPresent,
@@ -125,20 +204,21 @@ enum Skip {
 }
 
 /// Copies `from` to the new file `to` if it is a regular file, else notes why
-/// not under `name`. Only a failure to write the bundle itself is an error.
-fn copy_input(from: &Path, to: &Path, name: &str, notes: &mut Vec<String>) -> io::Result<()> {
+/// not under `name`. Only a failure to write the bundle itself is an error:
+/// an input that can't be opened or read is skipped and noted.
+fn copy_input(
+    from: &Path,
+    to: &Path,
+    name: &str,
+    notes: &mut Vec<String>,
+    create: Create,
+) -> io::Result<()> {
     let skip = match open_regular(from) {
-        Ok(Some(mut src)) => {
-            let mut dst = private::create_new_file(to)?;
-            match io::copy(&mut src, &mut dst) {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    drop(dst);
-                    let _ = fs::remove_file(to);
-                    Skip::Unreadable(e.kind())
-                }
-            }
-        }
+        Ok(Some(src)) => match copy_new(src, to, create) {
+            Ok(()) => return Ok(()),
+            Err(CopyError::Read(e)) => Skip::Unreadable(e.kind()),
+            Err(CopyError::Write(e)) => return Err(e),
+        },
         Ok(None) => Skip::NotRegular,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Skip::NotPresent,
         Err(e) => Skip::Unreadable(e.kind()),
@@ -151,6 +231,35 @@ fn copy_input(from: &Path, to: &Path, name: &str, notes: &mut Vec<String>) -> io
     Ok(())
 }
 
+/// Which side of a copy failed.
+#[derive(Debug)]
+enum CopyError {
+    Read(io::Error),
+    Write(io::Error),
+}
+
+/// Copies `src` into the new file `to`. On a read error the partial copy is
+/// removed (the input is skipped); on a write error it is left for the
+/// caller, which drops the whole bundle.
+fn copy_new(mut src: impl Read, to: &Path, create: Create) -> Result<(), CopyError> {
+    let mut dst = create(to).map_err(CopyError::Write)?;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(dst);
+                let _ = fs::remove_file(to);
+                return Err(CopyError::Read(e));
+            }
+        };
+        dst.write_all(&buf[..n]).map_err(CopyError::Write)?;
+    }
+    dst.flush().map_err(CopyError::Write)
+}
+
 /// `path` opened for reading if it is a regular file (not a link, folder or
 /// device), checked before and after opening so a swap in between is caught.
 fn open_regular(path: &Path) -> io::Result<Option<File>> {
@@ -158,17 +267,35 @@ fn open_regular(path: &Path) -> io::Result<Option<File>> {
     if !before.file_type().is_file() {
         return Ok(None);
     }
+    reopen_regular(path, &before)
+}
+
+/// Opens `path`, which was the regular file `before` describes, and returns
+/// it only if it still is that file. A final link is never followed, and on
+/// Unix a FIFO swapped in since does not block the open (regular files
+/// ignore `O_NONBLOCK`).
+fn reopen_regular(path: &Path, before: &fs::Metadata) -> io::Result<Option<File>> {
     let mut o = fs::OpenOptions::new();
     o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, never its target.
         o.custom_flags(0x0020_0000);
     }
-    let file = o.open(path)?;
+    let file = match o.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let after = file.metadata()?;
-    Ok((after.file_type().is_file() && same_file(&before, &after)).then_some(file))
+    Ok((after.file_type().is_file() && same_file(before, &after)).then_some(file))
 }
 
 #[cfg(unix)]
@@ -209,7 +336,7 @@ fn stamp_order(text: &str) -> Option<(chrono::NaiveDateTime, u32)> {
 
 /// Copies the [`BUNDLE_LOGS`] newest run logs (by the stamp in their names)
 /// into `to`. Entries of `logs/` that are not regular files are noted.
-fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>) -> io::Result<()> {
+fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>, create: Create) -> io::Result<()> {
     // A linked logs folder could lead anywhere: not followed.
     if fs::symlink_metadata(logs).is_ok_and(|md| !md.file_type().is_dir()) {
         notes.push("skipped logs: not a regular folder".into());
@@ -248,7 +375,7 @@ fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>) -> io::Result<()> 
     create_private_dir(to)?;
     for (_, _, name) in found {
         let shown = format!("logs/{}", name.to_string_lossy());
-        copy_input(&logs.join(&name), &to.join(&name), &shown, notes)?;
+        copy_input(&logs.join(&name), &to.join(&name), &shown, notes, create)?;
     }
     Ok(())
 }
@@ -256,7 +383,7 @@ fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>) -> io::Result<()> 
 /// The app version, the system, and each pair side's drive by label (never a
 /// path): connected or not, and its free space when connected.
 fn about_text(
-    session: Option<&Session>,
+    session: Option<&Snapshot>,
     volumes: &dyn Volumes,
     app_version: &str,
     now: SystemTime,
@@ -278,12 +405,12 @@ fn about_text(
         None => {
             let _ = writeln!(out, "pairs: not loaded (pairs.json could not be read)");
         }
-        Some(s) if s.pairs().is_empty() => {
+        Some(s) if s.pairs.is_empty() => {
             let _ = writeln!(out, "pairs: none");
         }
         Some(s) => {
             let _ = writeln!(out, "pairs:");
-            for pair in s.pairs() {
+            for pair in &s.pairs {
                 let _ = writeln!(out, "  {:?}", pair.name);
                 let _ = writeln!(out, "    source: {}", side_text(&pair.source, volumes));
                 for (i, r) in pair.replicas().iter().enumerate() {
@@ -506,7 +633,7 @@ mod tests {
         write(&w.src(), "a.txt", b"a");
         scan(&mut s, &w.v);
 
-        let bundle = write_bundle(&w.paths, Some(&s), &w.v, "9.9.9", now()).unwrap();
+        let bundle = write_bundle(&w.paths, Some(&Snapshot::of(&s)), &w.v, "9.9.9", now()).unwrap();
 
         assert!(bundle.starts_with(w.help()));
         let name = bundle.file_name().unwrap().to_string_lossy().into_owned();
@@ -552,7 +679,7 @@ mod tests {
     fn without_a_preview_there_is_no_plan() {
         let w = world();
         let s = session(&w);
-        let bundle = write_bundle(&w.paths, Some(&s), &w.v, "1.0.0", now()).unwrap();
+        let bundle = write_bundle(&w.paths, Some(&Snapshot::of(&s)), &w.v, "1.0.0", now()).unwrap();
         // No settings.json was ever written; about.txt says so.
         assert_eq!(
             files_in(&bundle),
@@ -599,7 +726,7 @@ mod tests {
         let s = Session::open(w.paths.clone()).unwrap();
         assert_eq!(s.pairs()[0].replicas().len(), 1);
 
-        let bundle = write_bundle(&w.paths, Some(&s), &w.v, "1.0.0", now()).unwrap();
+        let bundle = write_bundle(&w.paths, Some(&Snapshot::of(&s)), &w.v, "1.0.0", now()).unwrap();
 
         assert_eq!(fs::read_to_string(bundle.join("pairs.json")).unwrap(), old);
         assert_eq!(fs::read_to_string(w.paths.pairs_file()).unwrap(), old);
@@ -618,7 +745,7 @@ mod tests {
             .unwrap();
         w.v.unmount("C"); // the rotated disk is away
 
-        let bundle = write_bundle(&w.paths, Some(&s), &w.v, "1.0.0", now()).unwrap();
+        let bundle = write_bundle(&w.paths, Some(&Snapshot::of(&s)), &w.v, "1.0.0", now()).unwrap();
 
         let a = about(&bundle);
         assert!(a.contains("\"Photos\""), "{a}");
@@ -645,7 +772,7 @@ mod tests {
         seven_logs(&w);
         scan(&mut s, &w.v);
 
-        let bundle = write_bundle(&w.paths, Some(&s), &w.v, "1.0.0", now()).unwrap();
+        let bundle = write_bundle(&w.paths, Some(&Snapshot::of(&s)), &w.v, "1.0.0", now()).unwrap();
 
         for f in files_in(&bundle) {
             let bytes = fs::read(bundle.join(&f)).unwrap();
@@ -849,5 +976,187 @@ mod tests {
         for f in files_in(&bundle) {
             assert_eq!(mode(&bundle.join(&f)), 0o600, "{f}");
         }
+    }
+
+    /// A writer whose disk is full.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A reader that fails part way.
+    struct Broken;
+
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    fn file_name(p: &Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_write_error_fails_the_copy_rather_than_skipping_the_input() {
+        let w = world();
+        fs::write(w.paths.settings_file(), "{}").unwrap();
+        let full = |_: &Path| -> io::Result<Box<dyn Write>> { Ok(Box::new(Full)) };
+        let mut notes = Vec::new();
+        let to = w.t.path().join("settings.json");
+        let err = copy_input(
+            &w.paths.settings_file(),
+            &to,
+            "settings.json",
+            &mut notes,
+            &full,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_read_error_drops_the_partial_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let to = t.path().join("x.log");
+        let err = copy_new(Broken, &to, &create_private).unwrap_err();
+        assert!(
+            matches!(&err, CopyError::Read(e) if e.kind() == io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
+        assert!(!to.exists());
+        let err = copy_new(
+            &b"log"[..],
+            &to,
+            &|_: &Path| -> io::Result<Box<dyn Write>> { Ok(Box::new(Full)) },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CopyError::Write(_)), "{err:?}");
+    }
+
+    /// A disk that fills up while the bundle is written: an error, no folder
+    /// with a bundle name (nor a partial one) left behind, and the last good
+    /// bundles all still there.
+    #[test]
+    fn a_failed_bundle_leaves_nothing_and_keeps_the_good_ones() {
+        let w = world();
+        seven_logs(&w);
+        fs::write(w.paths.settings_file(), "{}").unwrap();
+        let mut good = Vec::new();
+        for day in 1..=3 {
+            let d = w
+                .help()
+                .join(format!("replica-sync-help-2020-01-0{day}_000000"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("about.txt"), "good").unwrap();
+            good.push(file_name(&d));
+        }
+        for failing in ["settings.json", "Photos-2026-10-05_120000.log", "about.txt"] {
+            let create = |p: &Path| -> io::Result<Box<dyn Write>> {
+                if p.file_name().is_some_and(|n| n == failing) {
+                    Ok(Box::new(Full))
+                } else {
+                    create_private(p)
+                }
+            };
+
+            let err = write_bundle_with(&w.paths, None, &w.v, "1.0.0", now(), &create).unwrap_err();
+
+            assert_eq!(err.code, "io", "{failing}");
+            let mut left: Vec<String> = fs::read_dir(w.help())
+                .unwrap()
+                .map(|e| file_name(&e.unwrap().path()))
+                .collect();
+            left.sort();
+            assert_eq!(left, good, "{failing}");
+            for d in &good {
+                assert_eq!(
+                    fs::read_to_string(w.help().join(d).join("about.txt")).unwrap(),
+                    "good"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_partial_folder_is_left_after_a_good_bundle() {
+        let w = world();
+        let bundle = write_bundle(&w.paths, None, &w.v, "1.0.0", now()).unwrap();
+        let left: Vec<String> = fs::read_dir(w.help())
+            .unwrap()
+            .map(|e| file_name(&e.unwrap().path()))
+            .collect();
+        assert_eq!(left, vec![file_name(&bundle)]);
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(p: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `f` on its own thread and fails the test if it blocks.
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("blocked on a FIFO")
+    }
+
+    /// A FIFO or a link swapped in between the check and the open: the open
+    /// neither blocks nor follows, and the input is not copied.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_link_swapped_in_after_the_check_is_refused() {
+        let w = world();
+        let path = w.paths.pairs_file();
+        fs::write(&path, "{}").unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        mkfifo(&path);
+        let p = path.clone();
+        let got = within_5s(move || reopen_regular(&p, &before).map(|f| f.is_some()));
+        assert!(!got.unwrap());
+
+        fs::remove_file(&path).unwrap();
+        let outside = w.t.path().join("outside.txt");
+        fs::write(&outside, MARKER).unwrap();
+        let before = fs::symlink_metadata(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        // Even with the metadata of the link's target, the link is not followed.
+        assert!(reopen_regular(&path, &before).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_among_the_inputs_are_skipped() {
+        let w = world();
+        mkfifo(&w.paths.pairs_file());
+        mkfifo(&w.logs().join("Photos-2026-10-09_120000.log"));
+        let paths = w.paths.clone();
+        let bundle = within_5s(move || {
+            write_bundle(&paths, None, &FakeVolumes::default(), "1.0.0", now()).unwrap()
+        });
+        assert_eq!(
+            files_in(&bundle),
+            ["about.txt"].into_iter().map(String::from).collect()
+        );
+        let a = about(&bundle);
+        assert!(a.contains("skipped pairs.json: not a regular file"), "{a}");
+        assert!(
+            a.contains("skipped logs/Photos-2026-10-09_120000.log: not a regular file"),
+            "{a}"
+        );
     }
 }

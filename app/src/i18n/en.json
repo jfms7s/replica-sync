@@ -187,6 +187,7 @@
   "help.continue": "Make the folder",
   "help.doneTitle": "Folder ready",
   "help.done": "The folder is now open. Send it, or the files inside it, to the person helping you.",
+  "help.notOpened": "The folder was made but could not be opened. You will find it in the replica-sync data folder, at {folder}. Send it, or the files inside it, to the person helping you.",
   "help.failed": "The help folder could not be made: {error}",
 
   "reason.skip.link": "link (not followed)",

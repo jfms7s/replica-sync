@@ -5,7 +5,7 @@ import { I18nProvider } from '../i18n';
 import type { RunView } from '../api';
 
 vi.mock('../api', () => ({
-  api: { emptyRun: vi.fn().mockResolvedValue(undefined), openPath: vi.fn(), helpBundle: vi.fn().mockResolvedValue(undefined) },
+  api: { emptyRun: vi.fn().mockResolvedValue(undefined), openPath: vi.fn(), helpBundle: vi.fn().mockResolvedValue({ opened: true, folder: 'help/x' }) },
 }));
 import { api } from '../api';
 import Result from './Result';

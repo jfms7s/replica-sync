@@ -13,7 +13,7 @@ describe('GetHelp', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
   it('says what the folder holds and that it has file names before making it', async () => {
-    vi.mocked(api.helpBundle).mockResolvedValue(undefined);
+    vi.mocked(api.helpBundle).mockResolvedValue({ opened: true, folder: 'help/replica-sync-help-2026-12-06_120000' });
     show();
     await userEvent.click(screen.getByRole('button', { name: 'Get help' }));
     const dialog = screen.getByRole('dialog', { name: 'Get help' });
@@ -22,9 +22,27 @@ describe('GetHelp', () => {
     expect(api.helpBundle).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Make the folder' }));
     expect(api.helpBundle).toHaveBeenCalledTimes(1);
-    expect(await screen.findByRole('status')).toHaveTextContent('Send it, or the files inside it, to the person helping you.');
+    const done = await screen.findByRole('status');
+    expect(done).toHaveTextContent('The folder is now open. Send it, or the files inside it, to the person helping you.');
+    expect(screen.getByRole('dialog', { name: 'Folder ready' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['en', 'Get help', 'Make the folder', 'Folder ready',
+      'The folder was made but could not be opened. You will find it in the replica-sync data folder, at help/replica-sync-help-2026-12-06_120000. Send it, or the files inside it, to the person helping you.'],
+    ['pt-PT', 'Pedir ajuda', 'Criar a pasta', 'Pasta pronta',
+      'A pasta foi criada, mas não foi possível abri-la. Encontra-a na pasta de dados do replica-sync, em help/replica-sync-help-2026-12-06_120000. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.'],
+  ] as const)('says where to find a folder it made but could not open (%s)', async (lang, button, make, title, text) => {
+    vi.mocked(api.helpBundle).mockResolvedValue({ opened: false, folder: 'help/replica-sync-help-2026-12-06_120000' });
+    show(lang);
+    await userEvent.click(screen.getByRole('button', { name: button }));
+    await userEvent.click(screen.getByRole('button', { name: make }));
+    const status = await screen.findByRole('status');
+    expect(status).toHaveTextContent(text);
+    expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('Cancel makes nothing', async () => {

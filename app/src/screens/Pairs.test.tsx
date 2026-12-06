@@ -45,7 +45,7 @@ describe('Pairs', () => {
 
   it('Get help asks first, then makes the help folder', async () => {
     vi.mocked(api.listPairs).mockResolvedValue([view()]);
-    vi.mocked(api.helpBundle).mockResolvedValue(undefined);
+    vi.mocked(api.helpBundle).mockResolvedValue({ opened: true, folder: 'help/x' });
     render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} /></I18nProvider>);
     await screen.findByText('Photos');
     await userEvent.click(screen.getByRole('button', { name: 'Get help' }));

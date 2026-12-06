@@ -121,6 +121,9 @@ export interface TrashRunInfo { id: string; files: number; bytes: number; unreco
 export interface TrashItem { path: RelPath; size: number; mtime_ns: number; reason: 'deleted' | 'replaced' }
 export interface TrashRunContents { items: TrashItem[]; unrecorded: RelPath[]; bytes: number }
 
+/** A written support bundle: `opened` is false when the file manager could not show it; `folder` is relative to the app data folder. */
+export interface HelpBundle { opened: boolean; folder: string }
+
 export const api = {
   startupStatus: () => invoke<void>('startup_status'),
   getSettings: () => invoke<SettingsView>('get_settings'),
@@ -165,8 +168,8 @@ export const api = {
   emptyRun: (id: string, replica: number | undefined, run: string) => invoke<void>('empty_run', { id, replica, run }),
   openLogsFolder: () => invoke<void>('open_logs_folder'),
   openDataFolder: () => invoke<void>('open_data_folder'),
-  /** Writes a support bundle in the app data folder and shows it in the file manager. */
-  helpBundle: () => invoke<void>('help_bundle'),
+  /** Writes a support bundle in the app data folder and tries to show it in the file manager. */
+  helpBundle: () => invoke<HelpBundle>('help_bundle'),
   openPath: (path: string) => invoke<void>('open_path', { path }),
 };
 

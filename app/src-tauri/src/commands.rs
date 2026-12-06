@@ -459,22 +459,45 @@ pub fn open_data_folder(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
 /// "Get help": writes a support bundle in the app data folder (see
 /// `app_state::help`) and shows it in the file manager. Takes no arguments
 /// and opens only the folder it just wrote. Works on the Broken screen too,
-/// where there is no session.
+/// where there is no session. The session is locked only to take what the
+/// bundle needs from it; the file work runs without the lock.
 #[tauri::command]
-pub async fn help_bundle(app: AppHandle) -> Res<()> {
+pub async fn help_bundle(app: AppHandle) -> Res<HelpBundleView> {
     let version = app.package_info().version.to_string();
-    let folder = blocking(&app, move |st| {
-        let guard = st.session.lock().unwrap_or_else(|e| e.into_inner());
-        help::write_bundle(
+    let (folder, shown) = blocking(&app, move |st| {
+        let snapshot = {
+            let guard = st.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(help::Snapshot::of)
+        };
+        let folder = help::write_bundle(
             &AppPaths::new(st.data_dir.clone()),
-            guard.as_ref(),
+            snapshot.as_ref(),
             &st.volumes,
             &version,
             SystemTime::now(),
-        )
+        )?;
+        // Shown to the user: relative to the data folder, which holds the
+        // OS user name.
+        let shown = folder
+            .strip_prefix(&st.data_dir)
+            .unwrap_or(&folder)
+            .to_string_lossy()
+            .into_owned();
+        Ok((folder, shown))
     })
     .await?;
-    open_path_raw(&app, &folder)
+    Ok(HelpBundleView {
+        opened: open_path_raw(&app, &folder).is_ok(),
+        folder: shown,
+    })
+}
+
+/// A bundle that was written; `opened` is false when the file manager could
+/// not show it, and `folder` is where it is inside the data folder.
+#[derive(Serialize)]
+pub struct HelpBundleView {
+    opened: bool,
+    folder: String,
 }
 
 /// Opens a run log. Only files inside the app's logs folder are opened.

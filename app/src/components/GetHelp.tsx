@@ -6,7 +6,8 @@ import Modal from './Modal';
 
 /**
  * "Get help": says what the support bundle holds (folder and file names, never file contents),
- * then asks Rust to write it and show it in the file manager. Nothing is sent anywhere.
+ * then asks Rust to write it and show it in the file manager (or says where it is when it can't be shown).
+ * Nothing is sent anywhere.
  */
 export default function GetHelp() {
   const { t, tx, lang } = useT();
@@ -18,8 +19,9 @@ export default function GetHelp() {
     setAsking(false);
     setBusy(true);
     try {
-      await api.helpBundle();
-      setOutcome({ ok: true, text: t('help.done') });
+      const { opened, folder } = await api.helpBundle();
+      // Made but not shown: say where it is (relative to the data folder; its full path holds the OS user name).
+      setOutcome({ ok: true, text: opened ? t('help.done') : t('help.notOpened', { folder }) });
     } catch (e) {
       setOutcome({ ok: false, text: t('help.failed', { error: errorText(tx, lang, e) }) });
     } finally {

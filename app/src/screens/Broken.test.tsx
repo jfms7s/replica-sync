@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 
-vi.mock('../api', () => ({ api: { openDataFolder: vi.fn(), helpBundle: vi.fn().mockResolvedValue(undefined) } }));
+vi.mock('../api', () => ({ api: { openDataFolder: vi.fn(), helpBundle: vi.fn().mockResolvedValue({ opened: true, folder: 'help/x' }) } }));
 import { api } from '../api';
 import Broken from './Broken';
 
