@@ -51,6 +51,7 @@ pub const ERROR_CODES: &[&str] = &[
     "pair.foldersRequired",
     "pair.nameRequired",
     "pair.badTrashDays",
+    "settings.badBackupAge",
     "drive.notConnected",
     "drive.folderMissing",
     "drive.wrongVolume",

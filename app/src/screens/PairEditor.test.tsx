@@ -22,7 +22,7 @@ describe('PairEditor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.builtinRules).mockResolvedValue(['Thumbs.db']);
-    vi.mocked(api.getSettings).mockResolvedValue({ settings: { language: 'auto', defaultTrashDays: 21 }, resolvedLanguage: 'en' });
+    vi.mocked(api.getSettings).mockResolvedValue({ settings: { language: 'auto', defaultTrashDays: 21, staleAfterDays: 7, oldAfterDays: 30 }, resolvedLanguage: 'en' });
   });
 
   it('shows a translated inline error and the same-drive tick when the engine asks for it', async () => {

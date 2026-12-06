@@ -32,7 +32,11 @@ export interface PairInput {
 }
 
 export type LanguageSetting = 'auto' | 'en' | 'pt-PT';
-export interface Settings { language: LanguageSetting; defaultTrashDays: number }
+export interface Settings {
+  language: LanguageSetting; defaultTrashDays: number;
+  /** Days after a last sync at which a backup is due (amber), and overdue (red); stale < old. */
+  staleAfterDays: number; oldAfterDays: number;
+}
 export interface SettingsView { settings: Settings; resolvedLanguage: 'en' | 'pt-PT' }
 
 export type SkipReason =

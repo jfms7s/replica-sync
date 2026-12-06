@@ -4,6 +4,10 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 
 ## Unreleased
 
+### Added
+- Backup age on the Pairs screen: each card (or, with two backup disks, each disk) gets a coloured edge and a badge, "Up to date", "Due" or "Overdue", and the last-sync line reads "Last sync 23 days ago (12 Sep 2026, 14:03)". A backup is due after 7 days and overdue after 30; both are in Settings. A pair that never synced stays neutral.
+- Once per launch, the Pairs screen offers to sync the stalest due backup whose source and backup drives are both connected ("Your Photos backup is 23 days old and the backup drive is connected. Sync now?"), naming how many others are also due. "Sync now" starts the scan as the card's Sync does; "Not now" hides it until the app is restarted. Nothing syncs without pressing a button.
+
 ## 0.8.0 — 2026-11-04
 
 Supersedes the unpublished 0.7.0 draft (and through it 0.6.0 and earlier) and includes all of their changes (below). Like them, not yet checked on a real Windows PC with an exFAT/FAT32 stick; the release stays a draft until the owner does. **Not checked on a real second backup disk either:** rotating replicas, find, size sort and the Update details were tested in the engine and the UI tests, not by hand.
