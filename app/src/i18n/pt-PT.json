@@ -187,7 +187,7 @@
   "help.continue": "Criar a pasta",
   "help.doneTitle": "Pasta pronta",
   "help.done": "A pasta está aberta. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.",
-  "help.notOpened": "A pasta foi criada, mas não foi possível abri-la. Encontra-a na pasta de dados do replica-sync, em {folder}. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.",
+  "help.notOpened": "A pasta foi criada, mas não foi possível abri-la. Encontre-a na pasta de dados do replica-sync, em {folder}. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.",
   "help.failed": "Não foi possível criar a pasta de ajuda: {error}",
 
   "reason.skip.link": "atalho (não seguido)",

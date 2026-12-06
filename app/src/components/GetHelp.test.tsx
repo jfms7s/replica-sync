@@ -33,7 +33,7 @@ describe('GetHelp', () => {
     ['en', 'Get help', 'Make the folder', 'Folder ready',
       'The folder was made but could not be opened. You will find it in the replica-sync data folder, at help/replica-sync-help-2026-12-06_120000. Send it, or the files inside it, to the person helping you.'],
     ['pt-PT', 'Pedir ajuda', 'Criar a pasta', 'Pasta pronta',
-      'A pasta foi criada, mas não foi possível abri-la. Encontra-a na pasta de dados do replica-sync, em help/replica-sync-help-2026-12-06_120000. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.'],
+      'A pasta foi criada, mas não foi possível abri-la. Encontre-a na pasta de dados do replica-sync, em help/replica-sync-help-2026-12-06_120000. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.'],
   ] as const)('says where to find a folder it made but could not open (%s)', async (lang, button, make, title, text) => {
     vi.mocked(api.helpBundle).mockResolvedValue({ opened: false, folder: 'help/replica-sync-help-2026-12-06_120000' });
     show(lang);
