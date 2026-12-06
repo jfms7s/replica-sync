@@ -1,0 +1,64 @@
+# cargo-mutants settings (CI: .github/workflows/mutation.yml; README "Mutation testing").
+#
+# Mutated: the workspace's default members, crates/core, crates/app-state and
+# crates/cli, minus the files below. The desktop crate (app/src-tauri) needs
+# WebKit and is not mutated. Scope is set with exclude_globs, not examine_globs:
+# cargo-mutants 27.1.0 adds a command-line `-f` to examine_globs instead of
+# narrowing them. Keep in sync with the README and .github/workflows/mutation.yml.
+exclude_globs = [
+  "app/**",
+  # Left out to keep a full run under 45 minutes locally (-j 2): run logs,
+  # the post-apply spot check, the pair store and drive identity. The engine
+  # that decides and applies changes (scan, diff, moves, plan, safety, execute,
+  # trash) is mutated in full.
+  "crates/core/src/runlog.rs",
+  "crates/core/src/verify.rs",
+  "crates/core/src/pairs.rs",
+  # (volume/windows.rs and volume/other.rs are not built on Linux and would
+  # stay excluded even if volume/ were mutated.)
+  "crates/core/src/volume/**",
+]
+
+exclude_re = [
+  # Test isolation: these mutants let a trash run id such as "../.." through,
+  # and the test `empty_run_deletes_permanently_and_rejects_bad_ids` then calls
+  # `remove_dir_all` on `<tempdir>/.sync-trash/../..`, which is the parent of
+  # the test's temp folder: all of TMPDIR (/tmp in CI), including the other
+  # mutants' build copies. Never run them.
+  'replace valid_run_id -> bool with true',
+  'replace && with \|\| in valid_run_id',
+  'replace == with != in valid_run_id',
+  'delete ! in run_dir',
+
+  # Test helpers: `mod batch_tests` is `#[cfg(all(test, ...))]`, which
+  # cargo-mutants does not read as test code.
+  'batch_tests::',
+
+  # Windows-only and other-OS code in files that are also built on Linux. On
+  # Linux these mutants change nothing that is compiled, so they would count as
+  # missed. By function name where the name is unique to that code:
+  'win_attrs::',
+  'durable::flush_all',
+  'durable::flush_chunk',
+  'durable::name_starts_with',
+  'durable::Replica::park',
+  'durable::Replica::flush_open',
+  'clear_read_only_below',
+  # ...and by line where a Linux function has the same name (open_no_follow,
+  # root_devs, keep_attributes and the Windows and other-OS `mod durable`).
+  # LINE NUMBERS: after editing execute.rs or trash.rs, check these still match
+  # only non-Linux code (`cargo mutants --list`, README "Mutation testing").
+  'crates/core/src/execute\.rs:(239|250|532|959|961|962|965):',
+  'crates/core/src/execute\.rs:(1326|1335|1343|1348|1356|1395|1401|1473|1475):',
+  'crates/core/src/execute\.rs:(1514|1518|1526|1530|1539|1545):',
+  'crates/core/src/trash\.rs:304:',
+]
+
+# The three app-state tree tests over 200k changes take 21 of the crate's
+# 22 seconds of tests (debug build) and only check speed; skipped for every
+# mutant so an app-state mutant costs about a second of tests, not 22. The
+# normal test run (`cargo test`, CI) still runs them.
+additional_cargo_test_args = ["--", "--skip", "200k_changes"]
+
+# A mutant gets 3x the unmutated test time before it counts as timed out.
+timeout_multiplier = 3.0
