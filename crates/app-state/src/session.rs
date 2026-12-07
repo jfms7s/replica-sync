@@ -309,6 +309,11 @@ impl Session {
         self.applying
     }
 
+    /// A scan or an apply is running (the app updater waits for neither).
+    pub fn is_busy(&self) -> bool {
+        self.applying || self.scanning
+    }
+
     pub fn builtin_rules() -> Vec<&'static str> {
         BUILTIN_PATTERNS.to_vec()
     }
@@ -320,7 +325,7 @@ impl Session {
     }
 
     fn ensure_idle(&self) -> Result<(), AppError> {
-        if self.applying || self.scanning {
+        if self.is_busy() {
             Err(AppError::new("apply.busy"))
         } else {
             Ok(())
@@ -2097,6 +2102,31 @@ mod tests {
             counters: j.counters.clone(),
             approx_files: j.approx_files,
         }
+    }
+
+    #[test]
+    fn busy_only_while_a_scan_runs() {
+        let mut w = world();
+        write(&w.src(), "a.txt", b"a");
+        assert!(!w.s.is_busy());
+        let job = w.s.begin_scan(&w.id, None, &w.v).unwrap();
+        assert!(w.s.is_busy());
+        let r = job.run();
+        w.s.finish_scan(job, r, &w.v).unwrap();
+        assert!(!w.s.is_busy());
+    }
+
+    #[test]
+    fn busy_only_while_an_apply_runs() {
+        let mut w = world();
+        write(&w.src(), "a.txt", b"a");
+        w.scan();
+        assert!(!w.s.is_busy());
+        let job = w.s.begin_apply(&w.v).unwrap();
+        assert!(w.s.is_busy());
+        let report = job.run_on(&w.v, &mut |_| {});
+        w.s.finish_apply(job, report).unwrap();
+        assert!(!w.s.is_busy());
     }
 
     #[test]
