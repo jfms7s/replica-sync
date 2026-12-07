@@ -1,0 +1,23 @@
+{
+  "version": "1.2.3",
+  "notes": "Fixture release.",
+  "pub_date": "2026-12-07T00:00:00.000Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRVWwzME5MZmRCZENNanlZdnMwY1lXWm92dkdBUEhwSlg1QzdlUFBTNUhjMTY4bEVqRDVRekhRRE1va3laWnRPL2p2L2dLck40Z2pwYjRkc1UrQWpXWGtRQUp1Sk5hRHdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjA3NTk5CWZpbGU6cmVwbGljYS1zeW5jXzEuMi4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjIuMwo2UmdPZUJkcko3UjdRcG1PWktxaDJTdjB1bktrSlJibkduTkswb3hJMnExY0JHVW9HUldCeW8vRXZtRm5ZcTVrK1JIa3NlVHBldHBGTkxSaXIxeWFEUT09Cg==",
+      "url": "https://github.com/example/replica-sync/releases/download/v1.2.3/replica-sync_1.2.3_x64-setup.exe"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRVWwzME5MZmRCZENNanlZdnMwY1lXWm92dkdBUEhwSlg1QzdlUFBTNUhjMTY4bEVqRDVRekhRRE1va3laWnRPL2p2L2dLck40Z2pwYjRkc1UrQWpXWGtRQUp1Sk5hRHdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjA3NTk5CWZpbGU6cmVwbGljYS1zeW5jXzEuMi4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjIuMwo2UmdPZUJkcko3UjdRcG1PWktxaDJTdjB1bktrSlJibkduTkswb3hJMnExY0JHVW9HUldCeW8vRXZtRm5ZcTVrK1JIa3NlVHBldHBGTkxSaXIxeWFEUT09Cg==",
+      "url": "https://github.com/example/replica-sync/releases/download/v1.2.3/replica-sync_1.2.3_x64-setup.exe"
+    },
+    "linux-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRVWwzME5MZmRCZENLOWt4SEt5U1k3bVlZdVo2b3A5Q2xGM3htZzVqU1RleDZ0ZHd0M3ptVktDTmxGaG9aMHNEdzJvaGFNVVJGZWQyWUNkdEI5SStyaUdrV093cys1UGdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjA3NTk5CWZpbGU6cmVwbGljYS1zeW5jXzEuMi4zX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MS4yLjMKc1N3aVJ3VE5VY0QrbXBLcWs2YmdaUUNWUVZ0Y3QrdzRCNzNNbnRoMmg3eENJejJJUC9oakJXQm96aTRaeW4wbjNhOGRENEFrN0lhbzRnSW03YjRJQ2c9PQo=",
+      "url": "https://github.com/example/replica-sync/releases/download/v1.2.3/replica-sync_1.2.3_amd64.AppImage"
+    },
+    "linux-x86_64-appimage": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRVWwzME5MZmRCZENLOWt4SEt5U1k3bVlZdVo2b3A5Q2xGM3htZzVqU1RleDZ0ZHd0M3ptVktDTmxGaG9aMHNEdzJvaGFNVVJGZWQyWUNkdEI5SStyaUdrV093cys1UGdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjA3NTk5CWZpbGU6cmVwbGljYS1zeW5jXzEuMi4zX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MS4yLjMKc1N3aVJ3VE5VY0QrbXBLcWs2YmdaUUNWUVZ0Y3QrdzRCNzNNbnRoMmg3eENJejJJUC9oakJXQm96aTRaeW4wbjNhOGRENEFrN0lhbzRnSW03YjRJQ2c9PQo=",
+      "url": "https://github.com/example/replica-sync/releases/download/v1.2.3/replica-sync_1.2.3_amd64.AppImage"
+    }
+  }
+}

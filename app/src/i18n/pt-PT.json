@@ -190,6 +190,14 @@
   "help.notOpened": "A pasta foi criada, mas não foi possível abri-la. Encontre-a na pasta de dados do replica-sync, em {folder}. Envie-a, ou os ficheiros que tem dentro, a quem o está a ajudar.",
   "help.failed": "Não foi possível criar a pasta de ajuda: {error}",
 
+  "update.available": "O replica-sync {version} está disponível.",
+  "update.later": "Agora não",
+  "update.install": "Instalar e reiniciar",
+  "update.installingTitle": "A instalar a atualização",
+  "update.downloading": "A transferir o replica-sync {version}…",
+  "update.restarts": "O replica-sync reinicia-se sozinho quando terminar.",
+  "update.failed": "Não foi possível instalar a atualização: {error}",
+
   "reason.skip.link": "atalho (não seguido)",
   "reason.skip.fileVsFolder": "um ficheiro de um lado e uma pasta do outro",
   "reason.skip.caseCollision": "dois nomes só diferem em maiúsculas; o disco da cópia não consegue guardar os dois",
