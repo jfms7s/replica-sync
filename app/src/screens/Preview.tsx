@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Navigate } from '../App';
-import { api, pickSaveFile, type PreviewSummary } from '../api';
+import { api, type PreviewSummary } from '../api';
 import Modal from '../components/Modal';
 import { diskName } from '../disks';
 import { formatBytes, formatCount } from '../format';
@@ -43,10 +43,7 @@ export default function Preview({ summary: initial, navigate }: { summary: Previ
 
   const savePreview = async () => {
     try {
-      const file = await pickSaveFile(`${s.pairName}-preview.txt`);
-      if (!file) return;
-      await api.savePreview(file);
-      setMessage(t('preview.saved'));
+      if (await api.savePreview()) setMessage(t('preview.saved'));
     } catch (e) {
       setMessage(errorText(tx, lang, e));
     }

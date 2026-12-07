@@ -2,7 +2,7 @@
 // Rust serde shapes: app-state types are camelCase, core types snake_case.
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { open, save } from '@tauri-apps/plugin-dialog';
+import { open } from '@tauri-apps/plugin-dialog';
 
 export type RelPath = string;
 export type SideKind = 'Source' | 'Replica';
@@ -151,7 +151,8 @@ export const api = {
   toggle: (path: RelPath) => invoke<PreviewSummary>('toggle', { path }),
   selectAll: (on: boolean) => invoke<PreviewSummary>('select_all', { on }),
   confirmWrongFolder: () => invoke<PreviewSummary>('confirm_wrong_folder'),
-  savePreview: (file: string) => invoke<void>('save_preview', { file }),
+  /** Rust shows the save dialog and writes only where the user picks; false when cancelled. */
+  savePreview: () => invoke<boolean>('save_preview'),
   apply: () => invoke<void>('apply'),
   retryFailed: () => invoke<void>('retry_failed'),
   pause: () => invoke<void>('pause'),
@@ -186,8 +187,4 @@ export async function onEvent<T>(name: EventName, cb: (payload: T) => void): Pro
 export async function pickFolder(title?: string): Promise<string | null> {
   const r = await open({ directory: true, multiple: false, title });
   return typeof r === 'string' ? r : null;
-}
-
-export async function pickSaveFile(defaultName: string): Promise<string | null> {
-  return save({ defaultPath: defaultName });
 }

@@ -13,6 +13,9 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 ### Changed
 - One installer per OS: the release builds the Windows setup `.exe` (NSIS, per-user, the format the updater installs) and the Linux AppImage. The `.msi` and the `.deb` are gone; uninstall an `.msi` install before running the setup `.exe`.
 
+### Security
+- "Save preview" now shows its save dialog from the app's Rust side and writes only to the file picked there; the window's code can no longer name the file it writes, and it may now open only the folder picker (its save and message dialog permissions are removed).
+
 ## 0.8.0 — 2026-11-04
 
 Supersedes the unpublished 0.7.0 draft (and through it 0.6.0 and earlier) and includes all of their changes (below). Like them, not yet checked on a real Windows PC with an exFAT/FAT32 stick; the release stays a draft until the owner does. **Not checked on a real second backup disk either:** rotating replicas, find, size sort and the Update details were tested in the engine and the UI tests, not by hand.

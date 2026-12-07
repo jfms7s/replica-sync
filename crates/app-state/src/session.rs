@@ -704,10 +704,19 @@ impl Session {
         self.summary()
     }
 
+    /// Writes the open preview to `file`. The app passes only a path the user
+    /// picked in the save dialog Rust shows, never one from the webview.
     pub fn save_preview(&self, file: &Path) -> Result<(), AppError> {
         let c = self.current()?;
         std::fs::write(file, runlog::render_plan(&c.prepared.plan, &c.selection))?;
         Ok(())
+    }
+
+    /// The file name the save dialog suggests for the open preview:
+    /// `<pair name>-preview.txt`, made a bare file name.
+    pub fn preview_file_name(&self) -> Result<String, AppError> {
+        let c = self.current()?;
+        Ok(preview_file_name(&self.pair(&c.pair_id)?.name))
     }
 
     /// The open preview as [`save_preview`](Self::save_preview) writes it;
@@ -1001,6 +1010,29 @@ fn check_backup_age(stale: u32, old: u32) -> Result<(), AppError> {
         return Err(AppError::new("settings.badBackupAge").with("max", MAX_BACKUP_AGE_DAYS));
     }
     Ok(())
+}
+
+/// `<pair name>-preview.txt` as a bare file name: no path separators, no
+/// characters Windows refuses, no `..`, and no dots or spaces at the ends of
+/// the name part, so the dialog's suggestion can never point elsewhere.
+fn preview_file_name(pair_name: &str) -> String {
+    let mut stem: String = pair_name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    while stem.contains("..") {
+        stem = stem.replace("..", ".");
+    }
+    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() {
+        "preview.txt".to_owned()
+    } else {
+        format!("{stem}-preview.txt")
+    }
 }
 
 #[cfg(test)]
@@ -1515,6 +1547,45 @@ mod tests {
         assert!(run.log_path.as_ref().is_some_and(|p| p.exists()));
         assert!(w.s.pair_views(&w.v)[0].replicas[0].last_sync.is_some());
         assert!(w.scan().is_empty);
+    }
+
+    #[test]
+    fn save_preview_writes_the_open_preview_and_suggests_a_name() {
+        let mut w = world();
+        assert!(w.s.preview_file_name().is_err());
+        write(&w.src(), "a.txt", b"a");
+        w.scan();
+        assert_eq!(w.s.preview_file_name().unwrap(), "Photos-preview.txt");
+        let file = w.t.path().join("saved.txt");
+        w.s.save_preview(&file).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            w.s.preview_plan_text().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_suggested_preview_name_is_a_bare_file_name() {
+        for (pair, want) in [
+            ("Photos", "Photos-preview.txt"),
+            ("Fotos 2024", "Fotos 2024-preview.txt"),
+            ("../../.config/x", "_._.config_x-preview.txt"),
+            ("..", "preview.txt"),
+            ("a/b\\c:d*e?f\"g<h>i|j", "a_b_c_d_e_f_g_h_i_j-preview.txt"),
+            ("C:\\Windows\\x", "C__Windows_x-preview.txt"),
+            ("tab\there", "tab_here-preview.txt"),
+            (" .hidden. ", "hidden-preview.txt"),
+            ("", "preview.txt"),
+        ] {
+            let name = preview_file_name(pair);
+            assert_eq!(name, want, "pair name {pair:?}");
+            let mut parts = Path::new(&name).components();
+            assert!(
+                matches!(parts.next(), Some(std::path::Component::Normal(_)))
+                    && parts.next().is_none(),
+                "{name:?} is not a bare file name"
+            );
+        }
     }
 
     #[test]

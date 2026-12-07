@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 type Res<T> = Result<T, AppError>;
@@ -272,9 +273,26 @@ pub fn confirm_wrong_folder(state: State<'_, AppState>) -> Res<PreviewSummary> {
     with_session(&state, |s| s.confirm_guard())
 }
 
+/// "Save preview": shows the save dialog from Rust and writes the open
+/// preview only to the file the user picks there. Takes no path, so the
+/// webview cannot choose where it writes. `false` when the user cancels.
 #[tauri::command]
-pub async fn save_preview(app: AppHandle, file: PathBuf) -> Res<()> {
-    blocking(&app, move |st| with_session(st, |s| s.save_preview(&file))).await
+pub async fn save_preview(app: AppHandle, window: Window) -> Res<bool> {
+    let name = blocking(&app, |st| with_session(st, |s| s.preview_file_name())).await?;
+    let dialog = app.dialog().file().set_parent(&window).set_file_name(name);
+    // The dialog waits for the user: wait on a blocking thread, never on the
+    // main thread (that would deadlock the event loop) or an async worker.
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| AppError::new("io").with("detail", e))?;
+    let Some(picked) = picked else {
+        return Ok(false);
+    };
+    let file = picked
+        .into_path()
+        .map_err(|e| AppError::new("io").with("detail", e))?;
+    blocking(&app, move |st| with_session(st, |s| s.save_preview(&file))).await?;
+    Ok(true)
 }
 
 fn spawn_apply(app: AppHandle, job: ApplyJob) {
