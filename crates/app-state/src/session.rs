@@ -394,7 +394,7 @@ impl Session {
                 pair
             }
         };
-        self.check_other_pairs(&pair, volumes)?;
+        self.check_other_pairs(&pair, None, volumes)?;
         let before = self.store.pairs.clone();
         self.store.upsert(pair.clone());
         self.save_or_roll_back(before)?;
@@ -469,10 +469,16 @@ impl Session {
     }
 
     /// Refuses `pair` when its folders clash with another saved pair's (see
-    /// [`pairs::check_other_pairs`]).
-    fn check_other_pairs(&self, pair: &Pair, volumes: &dyn Volumes) -> Result<(), AppError> {
+    /// [`pairs::check_other_pairs`]); with `replica`, only its source and
+    /// that backup disk are checked.
+    fn check_other_pairs(
+        &self,
+        pair: &Pair,
+        replica: Option<usize>,
+        volumes: &dyn Volumes,
+    ) -> Result<(), AppError> {
         let others = self.store.pairs.iter().filter(|p| p.id != pair.id);
-        Ok(pairs::check_other_pairs(pair, others, volumes)?)
+        Ok(pairs::check_other_pairs(pair, replica, others, volumes)?)
     }
 
     /// Changes a copy of the pair, then stores it and drops a preview that no
@@ -499,7 +505,7 @@ impl Session {
         let mut pair = self.pair(id)?.clone();
         edit(&mut pair)?;
         if let Some(volumes) = check_overlap {
-            self.check_other_pairs(&pair, volumes)?;
+            self.check_other_pairs(&pair, None, volumes)?;
         }
         let before = self.store.pairs.clone();
         self.store.upsert(pair.clone());
@@ -794,8 +800,9 @@ impl Session {
         pairs::verify_source(pair, &c.resolved, volumes)?;
         pairs::verify_replica(pair, c.replica, &c.resolved, volumes)?;
         // A drive mounted elsewhere, or a folder re-linked outside the app,
-        // can make two pairs clash after they were saved.
-        self.check_other_pairs(pair, volumes)?;
+        // can make two pairs clash after they were saved. Only the folders
+        // this sync uses: a clash on the other backup disk doesn't block it.
+        self.check_other_pairs(pair, Some(c.replica), volumes)?;
         Ok(())
     }
 
@@ -2061,6 +2068,116 @@ mod tests {
         assert_eq!(e.params["name"], "Docs");
         assert!(!w.s.is_applying());
         assert!(!w.rep().join("a.txt").exists());
+    }
+
+    impl World {
+        /// Puts "Docs" (diskD/Docs to the folders in `reps`, one backup disk
+        /// each) straight into the store, past the check against other
+        /// pairs, as a store saved before the check existed may hold it.
+        /// Disks D and E are mounted at `diskD` and `diskE`.
+        fn sneak_in_docs(&mut self, reps: &[&str]) -> String {
+            for disk in ["D", "E"] {
+                let root = self.t.path().join(format!("disk{disk}"));
+                fs::create_dir_all(&root).unwrap();
+                self.v.mount(disk, &root);
+            }
+            let folders: Vec<_> = std::iter::once(&"diskD/Docs")
+                .chain(reps)
+                .map(|d| self.t.path().join(d))
+                .collect();
+            for d in &folders {
+                fs::create_dir_all(d).unwrap();
+            }
+            let new = NewPair {
+                name: "Docs",
+                source: &folders[0],
+                replica: &folders[1],
+                user_rules: vec![],
+                trash_days: 30,
+                allow_same_volume: false,
+            };
+            let mut docs = pairs::create_pair(new, &self.v).unwrap();
+            for d in &folders[2..] {
+                pairs::add_replica(&mut docs, d, false, &self.v).unwrap();
+            }
+            let id = docs.id.clone();
+            self.s.store.pairs.push(docs);
+            id
+        }
+
+        fn rename(&mut self, id: &str, name: &str) -> Result<Pair, AppError> {
+            let input = PairInput {
+                id: Some(id.into()),
+                name: name.into(),
+                source: None,
+                replica: None,
+                user_rules: vec![],
+                trash_days: 30,
+                allow_same_volume: false,
+            };
+            self.s.save_pair(input, &self.v)
+        }
+    }
+
+    #[test]
+    fn overlapping_pairs_in_the_store_refuse_a_rename_until_a_disk_is_removed() {
+        let mut w = world();
+        let photos = w.id.clone();
+        let docs = w.sneak_in_docs(&["diskB/Backup/Docs", "diskE/Docs"]);
+        let e = w.rename(&photos, "Renamed").unwrap_err();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert_eq!(e.params["name"], "Docs");
+        let e = w.rename(&docs, "Papers").unwrap_err();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert_eq!(e.params["name"], "Photos");
+        // Dropping Docs' disk inside Photos' backup undoes the clash.
+        let left = w.s.remove_replica(&docs, 0).unwrap();
+        assert_eq!(left.replicas()[0].side.volume_id, "E");
+        assert_eq!(w.rename(&photos, "Renamed").unwrap().name, "Renamed");
+        assert_eq!(w.rename(&docs, "Papers").unwrap().name, "Papers");
+    }
+
+    #[test]
+    fn a_pair_overlapping_another_in_the_store_can_be_deleted() {
+        let mut w = world();
+        let docs = w.sneak_in_docs(&["diskB/Backup/Docs"]);
+        w.s.delete_pair(&docs).unwrap();
+        assert_eq!(w.s.pairs().len(), 1);
+        let photos = w.id.clone();
+        w.rename(&photos, "Renamed").unwrap();
+    }
+
+    #[test]
+    fn a_clash_on_the_other_backup_disk_does_not_block_a_sync() {
+        let mut w = rotating_world();
+        // Docs backs up inside Photos' disk 1 (C), not its disk 0 (B).
+        w.sneak_in_docs(&["diskC/Backup/Docs"]);
+        write(&w.src(), "a.txt", b"a");
+        w.scan_disk(Some(0));
+        w.apply();
+        assert!(w.rep().join("a.txt").exists());
+        w.scan_disk(Some(1));
+        let e = w.s.begin_apply(&w.v).err().unwrap();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert_eq!(e.params["name"], "Docs");
+        assert!(!w.rep_c().join("a.txt").exists());
+    }
+
+    #[test]
+    fn retry_refuses_to_begin_when_another_pair_overlaps_by_then() {
+        use replica_sync_core::execute::Outcome;
+        use replica_sync_core::reason::FailReason;
+        let mut w = world();
+        write(&w.src(), "a.txt", b"a");
+        w.scan();
+        let job = w.s.begin_apply(&w.v).unwrap();
+        let mut report = job.run_on(&w.v, &mut |_| {});
+        report.results[0].outcome = Outcome::Failed(FailReason::InUse);
+        w.s.finish_apply(job, report).unwrap();
+        w.sneak_in_docs(&["diskB/Backup/Docs"]);
+        let e = w.s.begin_retry(&w.v).err().unwrap();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert!(!w.s.is_applying());
     }
 
     #[test]
