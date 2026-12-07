@@ -2,9 +2,11 @@ name: release
 on:
   push:
     tags: ["v*"]
-  # A dry run (`gh workflow run release.yml`, from any branch): the `dry-run` jobs below
+  # A dry run (`gh workflow run release.yml`, on main only): the `dry-run` jobs below
   # build and sign the installers as a tag would, check them and keep them as a one-day
-  # artifact. No release is created or changed and no job gets a write token.
+  # artifact. No release is created or changed and no job gets a write token. Only on
+  # main because it signs with the real updater key and the artifacts of a public repo
+  # are public; a dispatch from another ref fails in `dry-run-ref`.
   workflow_dispatch:
 
 # Nothing by default; only the jobs that create or fill the draft release get
@@ -177,13 +179,26 @@ jobs:
           cat SHA256SUMS.txt
           gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
 
-  # Dry run only (workflow_dispatch): the `build` job's build and updater signing, with no
-  # release. Its own jobs, so the tag path above is untouched and nothing here holds a write
-  # token. Keep the setup steps in step with `build`. tauri-action given no `releaseId` or
-  # `tagName` only builds; it gets no GITHUB_TOKEN either, so it could not upload anyway.
-  # The CLI is not built: on a tag it exists only to be attached to the release.
+  # A dispatch from any ref but main: fail loudly instead of skipping every job in silence.
+  # No checkout, no token use, no secrets.
+  dry-run-ref:
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: The dry run only runs on main
+        shell: bash
+        run: |
+          echo "::error::The release dry run only runs on main (it signs with the real updater key and its artifacts are public). Start it with: gh workflow run release.yml --ref main"
+          exit 1
+
+  # Dry run only (workflow_dispatch on main): the `build` job's build and updater signing,
+  # with no release. Its own jobs, so the tag path above is untouched and nothing here holds
+  # a write token. Keep the setup steps in step with `build`. tauri-action given no
+  # `releaseId` or `tagName` only builds; it gets no GITHUB_TOKEN either, so it could not
+  # upload anyway. The CLI is not built: on a tag it exists only to be attached to the release.
   dry-run:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
     strategy:
@@ -211,6 +226,7 @@ jobs:
         with:
           # Not `v0-release` or a key it starts with: a tag build never restores what a dry run wrote.
           prefix-key: v0-dry-run
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
         working-directory: app
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
@@ -254,7 +270,7 @@ jobs:
   # Dry run only: both platforms' installers are there, each with a .sig by the configured key.
   dry-run-check:
     needs: dry-run
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
     runs-on: ubuntu-latest

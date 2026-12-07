@@ -44,10 +44,10 @@ npm run tauri dev                      # run the app
 
 ## Release
 
-A `v*` tag on `main` runs `.github/workflows/release.yml`, which builds the installers into a draft release once the tagged commit's `ci` run has passed. To check the installer build and the updater signing without a tag, start a dry run:
+A `v*` tag on `main` runs `.github/workflows/release.yml`, which builds the installers into a draft release once the tagged commit's `ci` run has passed. To check the installer build and the updater signing without a tag, start a dry run. It runs on `main` only, because it signs with the real updater key and the artifacts of this public repo are public; started from another branch it fails at once:
 
 ```bash
-gh workflow run release.yml              # on main; add --ref <branch> for another branch
+gh workflow run release.yml --ref main
 gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
 ```
 
