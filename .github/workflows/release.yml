@@ -4,12 +4,35 @@ on:
     tags: ["v*"]
 
 # Nothing by default; only the jobs that create or fill the draft release get
-# a write token.
+# a write token, and only after the read-only `gate` job passes.
 permissions: {}
 
 jobs:
+  # Runs first, read-only: nothing with a write token or a secret starts until it passes.
+  # Fails unless the tagged commit is on origin/main and the most recent `ci` run for
+  # exactly that commit on a push to main completed with success (PR runs do not count).
+  # Waits for a queued or running ci run for up to 45 minutes. See .github/scripts/release-gate.sh.
+  gate:
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history and every branch, so origin/main is there for the ancestor check.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tagged commit is on main and its ci run passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/release-gate.sh
+
   # One job creates the draft, so the two build jobs never race to create two.
   draft:
+    needs: gate
     permissions:
       contents: write
     runs-on: ubuntu-latest

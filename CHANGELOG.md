@@ -12,6 +12,7 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 
 ### Changed
 - One installer per OS: the release builds the Windows setup `.exe` (NSIS, per-user, the format the updater installs) and the Linux AppImage. The `.msi` and the `.deb` are gone; uninstall an `.msi` install before running the setup `.exe`.
+- A `v*` tag now makes a draft and builds only when the tagged commit is on `main` and the latest `ci` run for that commit on a push to `main` passed; while that run is still going, the release waits for it (up to 45 minutes).
 
 ## 0.8.0 — 2026-11-04
 
