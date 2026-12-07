@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider, type Lang } from '../i18n';
@@ -11,6 +11,12 @@ import UpdateBanner from './UpdateBanner';
 const offer = (install: UpdateOffer['install'] = vi.fn().mockResolvedValue(undefined)): UpdateOffer => ({ version: '0.9.0', install });
 const show = (o: UpdateOffer, onLater = vi.fn(), lang: Lang = 'en') =>
   render(<I18nProvider lang={lang}><UpdateBanner offer={o} onLater={onLater} /></I18nProvider>);
+/** Waits until Rust has answered the busy check and React has re-rendered with the answer. */
+const answered = async () => {
+  await vi.waitFor(() => expect(api.isBusy).toHaveBeenCalled());
+  // A macrotask runs every pending microtask, so the answer (or failure) has reached `setIdle`.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+};
 
 describe('UpdateBanner', () => {
   beforeEach(() => { vi.clearAllMocks(); });
@@ -25,17 +31,23 @@ describe('UpdateBanner', () => {
   it('offers nothing while a scan or apply is running', async () => {
     vi.mocked(api.isBusy).mockResolvedValue(true);
     show(offer());
-    await vi.waitFor(() => expect(api.isBusy).toHaveBeenCalled());
-    await Promise.resolve();
+    await answered();
     expect(screen.queryByText(/is available/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Install and restart' })).not.toBeInTheDocument();
+  });
+
+  // Control for the two tests around it: the same wait is long enough for the banner to show.
+  it('has shown the banner by the time an idle answer is in', async () => {
+    vi.mocked(api.isBusy).mockResolvedValue(false);
+    show(offer());
+    await answered();
+    expect(screen.getByText('replica-sync 0.9.0 is available.')).toBeInTheDocument();
   });
 
   it('offers nothing when it cannot tell whether the app is idle', async () => {
     vi.mocked(api.isBusy).mockRejectedValue({ code: 'store.unreadable', params: {} });
     show(offer());
-    await vi.waitFor(() => expect(api.isBusy).toHaveBeenCalled());
-    await Promise.resolve();
+    await answered();
     expect(screen.queryByText(/is available/)).not.toBeInTheDocument();
   });
 
