@@ -12,6 +12,7 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 
 ### Changed
 - One installer per OS: the release builds the Windows setup `.exe` (NSIS, per-user, the format the updater installs) and the Linux AppImage. The `.msi` and the `.deb` are gone; uninstall an `.msi` install before running the setup `.exe`.
+- The release workflow now has a gate: a `v*` tag on a commit that carries it makes a draft and builds only when the tagged commit is on `main`, the latest `ci` run for that commit on a push to `main` passed, and the tag still points at that commit once it has; while that run is still going, the release waits for it (up to 45 minutes). The workflow runs as it is in the tagged commit, so a tag on an older commit or on a branch without the gate is not stopped; a tag ruleset and a protected environment for the signing secrets are the owner's complementary controls.
 
 ## 0.8.0 — 2026-11-04
 
