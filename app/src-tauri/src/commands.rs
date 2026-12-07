@@ -66,6 +66,12 @@ pub fn startup_status(state: State<'_, AppState>) -> Res<()> {
     with_session(&state, |_| Ok(()))
 }
 
+/// Whether a scan or an apply is running; the UI installs an update only when not.
+#[tauri::command]
+pub fn is_busy(state: State<'_, AppState>) -> Res<bool> {
+    with_session(&state, |s| Ok(s.is_busy()))
+}
+
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
     // Settings are readable even when the pairs store is damaged (the

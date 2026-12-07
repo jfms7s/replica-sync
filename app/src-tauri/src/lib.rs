@@ -68,6 +68,9 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Self-update from GitHub Releases (minisign key in tauri.conf.json), then restart.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let (session, open_error) = match Session::open(AppPaths::new(data_dir.clone())) {
@@ -131,6 +134,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::startup_status,
+            commands::is_busy,
             commands::get_settings,
             commands::set_settings,
             commands::builtin_rules,
