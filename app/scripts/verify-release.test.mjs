@@ -1,14 +1,16 @@
 // The fixtures were made by `tauri signer` with two throwaway keys: pubkey.txt is the one that
 // signed good/, wrong-key.sig comes from the other.
+import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { keyId, verifyRelease } from './verify-release.mjs';
+import { keyId, verifyBundles, verifyRelease } from './verify-release.mjs';
 
 // Paths, not URLs: under jsdom `URL` is jsdom's, which node:fs does not take.
 const here = dirname(fileURLToPath(import.meta.url));
+const script = join(here, 'verify-release.mjs');
 const fixtures = join(here, 'fixtures', 'release');
 const pubkey = readFileSync(join(fixtures, 'pubkey.txt'), 'utf8');
 const exeSig = 'replica-sync_1.2.3_x64-setup.exe.sig';
@@ -65,5 +67,68 @@ describe('verify-release', () => {
     const d = release();
     rmSync(join(d, 'latest.json'));
     expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual(['latest.json is not in the release']);
+  });
+});
+
+// A dry run has no release and so no latest.json: only the built installers and their .sig files.
+describe('verify-release, dry run', () => {
+  const appImage = 'replica-sync_1.2.3_amd64.AppImage';
+  const exe = 'replica-sync_1.2.3_x64-setup.exe';
+  /** The good release without latest.json, less the files in `remove`. */
+  const bundles = (...remove) => {
+    const d = release();
+    for (const name of ['latest.json', ...remove]) rmSync(join(d, name));
+    return d;
+  };
+
+  it('passes both installers, each with a .sig by the configured key', () => {
+    expect(verifyBundles({ dir: bundles(), pubkey })).toEqual([]);
+  });
+
+  it('fails when an installer has no .sig', () => {
+    expect(verifyBundles({ dir: bundles(`${appImage}.sig`), pubkey })).toEqual([`${appImage} has no ${appImage}.sig`]);
+  });
+
+  it('fails when a platform has no installer', () => {
+    expect(verifyBundles({ dir: bundles(exe, exeSig), pubkey })).toEqual(['no windows-x86_64 installer (*_x64-setup.exe)']);
+  });
+
+  it('fails when a platform has more than one installer', () => {
+    const d = bundles();
+    cpSync(join(d, exe), join(d, 'replica-sync_1.2.2_x64-setup.exe'));
+    expect(verifyBundles({ dir: d, pubkey })).toEqual([
+      `2 windows-x86_64 installers (replica-sync_1.2.2_x64-setup.exe, ${exe}), expected one`,
+    ]);
+  });
+
+  it('fails when a .sig was made by another key', () => {
+    const d = bundles();
+    cpSync(join(fixtures, 'wrong-key.sig'), join(d, exeSig));
+    expect(verifyBundles({ dir: d, pubkey }))
+      .toEqual([`${exeSig} is signed by key 8457304E0F110A0E, not the configured 7441F72D0D7D9714`]);
+  });
+
+  it('runs from the command line with --dry-run', () => {
+    const d = bundles();
+    const confDir = mkdtempSync(join(tmpdir(), 'verify-release-conf-'));
+    const conf = join(confDir, 'tauri.conf.json');
+    writeFileSync(conf, JSON.stringify({ plugins: { updater: { pubkey } } }));
+    try {
+      const ok = spawnSync(process.execPath, [script, '--dry-run', d, conf], { encoding: 'utf8' });
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain('dry run ok');
+      rmSync(join(d, `${appImage}.sig`));
+      const bad = spawnSync(process.execPath, [script, '--dry-run', d, conf], { encoding: 'utf8' });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain(`::error::${appImage} has no ${appImage}.sig`);
+    } finally {
+      rmSync(confDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prints the usage without a folder', () => {
+    const r = spawnSync(process.execPath, [script, '--dry-run'], { encoding: 'utf8' });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('usage:');
   });
 });
