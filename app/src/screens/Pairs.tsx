@@ -8,10 +8,15 @@ import {
 import { useT } from '../i18n';
 import GetHelp from '../components/GetHelp';
 import Modal from '../components/Modal';
+import UpdateBanner from '../components/UpdateBanner';
 import { errorText, isAppError } from '../reasons';
+import type { UpdateOffer } from '../updater';
 
 /** Whether the launch banner was already decided; kept in `App` because `Pairs` remounts on every return. */
 export interface NudgeState { shown: boolean; markShown: () => void }
+
+/** A newer release found at launch (`null`: none, or dismissed); kept in `App` for the same reason. */
+export interface UpdateState { offer: UpdateOffer | null; later: () => void }
 
 /** A backup the launch banner offers to sync, and how many others are also due. */
 interface Nudge { view: PairView; replica: ReplicaView; days: number; more: number }
@@ -37,7 +42,7 @@ const BADGE: Record<Exclude<BackupAge, 'never'>, 'pairs.age.fresh' | 'pairs.age.
   fresh: 'pairs.age.fresh', stale: 'pairs.age.stale', old: 'pairs.age.old',
 };
 
-export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: NudgeState }) {
+export default function Pairs({ navigate, nudge, update }: { navigate: Navigate; nudge: NudgeState; update?: UpdateState }) {
   const { t, tx, lang } = useT();
   const [pairs, setPairs] = useState<PairView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -117,6 +122,7 @@ export default function Pairs({ navigate, nudge }: { navigate: Navigate; nudge: 
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
+      {update?.offer && <UpdateBanner offer={update.offer} onLater={update.later} />}
       {banner && (
         <div className="warn row spread" role="status">
           <span>

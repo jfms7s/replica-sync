@@ -6,7 +6,7 @@ import { I18nProvider } from '../i18n';
 import type { PairView, ReplicaView } from '../api';
 
 vi.mock('../api', () => ({
-  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn(), getSettings: vi.fn(), helpBundle: vi.fn() },
+  api: { listPairs: vi.fn(), relink: vi.fn(), relinkReplica: vi.fn(), getSettings: vi.fn(), helpBundle: vi.fn(), isBusy: vi.fn() },
   pickFolder: vi.fn(),
 }));
 import { api, pickFolder } from '../api';
@@ -53,6 +53,25 @@ describe('Pairs', () => {
     expect(api.helpBundle).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Make the folder' }));
     expect(api.helpBundle).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers a found update on the home screen when idle, and Not now hides it', async () => {
+    vi.mocked(api.listPairs).mockResolvedValue([view()]);
+    vi.mocked(api.isBusy).mockResolvedValue(false);
+    const later = vi.fn();
+    const update = { offer: { version: '0.9.0', install: vi.fn() }, later };
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} update={update} /></I18nProvider>);
+    expect(await screen.findByText('replica-sync 0.9.0 is available.')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Not now' }));
+    expect(later).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows no update banner without an offer', async () => {
+    vi.mocked(api.listPairs).mockResolvedValue([view()]);
+    render(<I18nProvider lang="en"><Pairs navigate={vi.fn()} nudge={seen} update={{ offer: null, later: vi.fn() }} /></I18nProvider>);
+    await screen.findByText('Photos');
+    expect(screen.queryByText(/is available/)).not.toBeInTheDocument();
+    expect(api.isBusy).not.toHaveBeenCalled();
   });
 
   it('shows the empty state', async () => {

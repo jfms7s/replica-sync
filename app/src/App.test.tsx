@@ -11,6 +11,7 @@ vi.mock('./api', () => ({
   },
   onEvent: vi.fn().mockResolvedValue(() => {}),
 }));
+vi.mock('./updater', () => ({ checkForUpdate: vi.fn().mockResolvedValue(null) }));
 import { api } from './api';
 import App from './App';
 

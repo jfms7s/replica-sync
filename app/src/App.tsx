@@ -4,13 +4,14 @@ import { I18nProvider, type Lang } from './i18n';
 import Applying from './screens/Applying';
 import Broken from './screens/Broken';
 import CloseGuard from './screens/CloseGuard';
-import Pairs, { type NudgeState } from './screens/Pairs';
+import Pairs, { type NudgeState, type UpdateState } from './screens/Pairs';
 import PairEditor from './screens/PairEditor';
 import Preview from './screens/Preview';
 import Result from './screens/Result';
 import Scanning from './screens/Scanning';
 import Settings from './screens/Settings';
 import Trash from './screens/Trash';
+import { checkForUpdate, type UpdateOffer } from './updater';
 
 export type Screen =
   | { name: 'pairs' }
@@ -34,6 +35,13 @@ export default function App() {
   // The launch banner on Pairs shows at most once per launch; Pairs remounts on every return.
   const [nudgeShown, setNudgeShown] = useState(false);
   const nudge = useMemo<NudgeState>(() => ({ shown: nudgeShown, markShown: () => setNudgeShown(true) }), [nudgeShown]);
+  // Checked once per launch; "Not now" hides it until the next launch.
+  const [offer, setOffer] = useState<UpdateOffer | null>(null);
+  const update = useMemo<UpdateState>(() => ({ offer, later: () => setOffer(null) }), [offer]);
+
+  useEffect(() => {
+    void checkForUpdate().then(setOffer);
+  }, []);
 
   useEffect(() => {
     // Unreadable settings keep the built-in language; worth a log line, not a screen.
@@ -51,18 +59,18 @@ export default function App() {
   if (!ready) return null;
   return (
     <I18nProvider lang={lang}>
-      {broken ? <Broken error={broken.error} /> : <Current screen={screen} navigate={setScreen} onLanguage={setLang} nudge={nudge} />}
+      {broken ? <Broken error={broken.error} /> : <Current screen={screen} navigate={setScreen} onLanguage={setLang} nudge={nudge} update={update} />}
       <CloseGuard />
     </I18nProvider>
   );
 }
 
-function Current({ screen, navigate, onLanguage, nudge }: {
-  screen: Screen; navigate: Navigate; onLanguage: (l: Lang) => void; nudge: NudgeState;
+function Current({ screen, navigate, onLanguage, nudge, update }: {
+  screen: Screen; navigate: Navigate; onLanguage: (l: Lang) => void; nudge: NudgeState; update: UpdateState;
 }) {
   switch (screen.name) {
     case 'pairs':
-      return <Pairs navigate={navigate} nudge={nudge} />;
+      return <Pairs navigate={navigate} nudge={nudge} update={update} />;
     case 'editor':
       return <PairEditor pair={screen.pair} navigate={navigate} />;
     case 'settings':

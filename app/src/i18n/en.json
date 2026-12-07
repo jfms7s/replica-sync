@@ -190,6 +190,14 @@
   "help.notOpened": "The folder was made but could not be opened. You will find it in the replica-sync data folder, at {folder}. Send it, or the files inside it, to the person helping you.",
   "help.failed": "The help folder could not be made: {error}",
 
+  "update.available": "replica-sync {version} is available.",
+  "update.later": "Not now",
+  "update.install": "Install and restart",
+  "update.installingTitle": "Installing the update",
+  "update.downloading": "Downloading replica-sync {version}…",
+  "update.restarts": "replica-sync restarts by itself when it is done.",
+  "update.failed": "The update could not be installed: {error}",
+
   "reason.skip.link": "link (not followed)",
   "reason.skip.fileVsFolder": "a file on one side and a folder on the other",
   "reason.skip.caseCollision": "two names differ only by capital letters; the backup drive can't hold both",

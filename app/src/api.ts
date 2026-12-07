@@ -126,6 +126,8 @@ export interface HelpBundle { opened: boolean; folder: string }
 
 export const api = {
   startupStatus: () => invoke<void>('startup_status'),
+  /** Whether a scan or an apply is running. */
+  isBusy: () => invoke<boolean>('is_busy'),
   getSettings: () => invoke<SettingsView>('get_settings'),
   setSettings: (settings: Settings) => invoke<SettingsView>('set_settings', { settings }),
   builtinRules: () => invoke<string[]>('builtin_rules'),
