@@ -26,8 +26,9 @@ import { fileURLToPath } from 'node:url';
 const PLATFORMS = ['windows-x86_64', 'linux-x86_64'];
 
 // The installer each platform's updater entry points at, as the Tauri bundler names it
-// (`<productName>_<version>_<arch>…`): the NSIS setup .exe and the AppImage.
-const INSTALLERS = [
+// (`<productName>_<version>_<arch>…`): the NSIS setup .exe and the AppImage. make-latest-json.mjs
+// builds latest.json from the same table.
+export const INSTALLERS = [
   ['windows-x86_64', '*_x64-setup.exe', /_x64-setup\.exe$/],
   ['linux-x86_64', '*_amd64.AppImage', /_amd64\.AppImage$/],
 ];

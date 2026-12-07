@@ -3,15 +3,27 @@ on:
   push:
     tags: ["v*"]
   # A dry run (`gh workflow run release.yml`, on main only): the `dry-run` jobs below
-  # build and sign the installers as a tag would, check them and keep them as a one-day
-  # artifact. No release is created or changed and no job gets a write token. Only on
-  # main because it signs with the real updater key and the artifacts of a public repo
-  # are public; a dispatch from another ref fails in `dry-run-ref`.
+  # build and sign the installers as a tag would, write and check latest.json and keep
+  # them as a one-day artifact. No release is created or changed and no job gets a write
+  # token. Only on main because it signs with the real updater key and the artifacts of a
+  # public repo are public; a dispatch from another ref fails in `dry-run-ref`.
   workflow_dispatch:
 
 # Nothing by default; only the jobs that create or fill the draft release get
 # a write token, and only after the read-only `gate` job passes.
 permissions: {}
+
+# The updater key (the TAURI_SIGNING_PRIVATE_KEY secrets) is only ever in the environment of one
+# step: the signing step of `sign` (or `dry-run-sign`), a job on a fresh runner that builds
+# nothing and installs the Tauri CLI with `npm ci --ignore-scripts`. The builds run with no key
+# and no write token, and make no updater artifacts (`createUpdaterArtifacts` is off through
+# app/src-tauri/unsigned-build.conf.json); a separate job keeps anything a dependency's build or
+# npm script left behind on the build runner (a changed file, GITHUB_ENV or GITHUB_PATH entry, a
+# process still running) away from the key.
+
+env:
+  # The release body, and the `notes` of latest.json.
+  RELEASE_NOTES: "Installers for Windows (setup .exe) and Linux (.AppImage). Installed copies update themselves from the latest published release. The Windows installer is not code-signed: in SmartScreen choose More info → Run anyway. See the README."
 
 jobs:
   # Runs first, read-only: nothing with a write token or a secret starts until it passes.
@@ -76,7 +88,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NOTES: "Installers for Windows (setup .exe) and Linux (.AppImage). Installed copies update themselves from the latest published release. The Windows installer is not code-signed: in SmartScreen choose More info → Run anyway. See the README."
         run: |
           # A draft has no tag yet, so look it up in the list (a re-run reuses it).
           existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
@@ -87,15 +98,17 @@ jobs:
             # moment to show up in the list.
             id="$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
               -f tag_name="$GITHUB_REF_NAME" -f name="replica-sync $GITHUB_REF_NAME" \
-              -f body="$NOTES" -F draft=true -F prerelease=false --jq .id)"
+              -f body="$RELEASE_NOTES" -F draft=true -F prerelease=false --jq .id)"
           fi
           test -n "$id"
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
+  # Builds the installers unsigned, with no secret and no write token (the build runs every
+  # crate's build script and `npm run build`), and hands them to `sign` as an artifact.
   build:
     needs: draft
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -104,6 +117,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -122,33 +137,118 @@ jobs:
           prefix-key: v0-release
       - run: npm ci
         working-directory: app
+      # Given no `releaseId` or `tagName` it only builds; it gets no GITHUB_TOKEN either.
+      # unsigned-build.conf.json turns `createUpdaterArtifacts` off: Tauri refuses to make
+      # updater artifacts without the private key. The installers are the same files; `sign`
+      # signs them. A path, not inline JSON, so no shell on Windows has to quote it; tauri-action
+      # and the CLI both read it relative to `app`.
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Signs the updater artifacts (`createUpdaterArtifacts`); installed copies check them
-          # against `plugins.updater.pubkey` in tauri.conf.json. The key lives only in these secrets.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        id: build
         with:
           projectPath: app
-          # Upload into the draft the `draft` job made; never create one here.
-          releaseId: ${{ needs.draft.outputs.release_id }}
-          # latest.json, which the updater reads from releases/latest/download once the draft is published.
-          uploadUpdaterJson: true
-      # The test CLI, for the manual exFAT drive-id check (`replica-sync-cli volume E:\`).
-      - name: Attach the CLI (Windows)
-        if: runner.os == 'Windows'
+          args: --config src-tauri/unsigned-build.conf.json
+      # tauri-action passes a build that made no bundles when it has nothing to upload, so
+      # this fails unless there is exactly the installer. Keep in step with `dry-run`.
+      - name: Collect the installer
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_PATHS: ${{ steps.build.outputs.artifactPaths }}
         run: |
-          cargo build --release --locked -p replica-sync-cli
-          gh release upload "${{ github.ref_name }}" target/release/replica-sync-cli.exe --clobber
+          node -e '
+            const { copyFileSync, mkdirSync } = require("node:fs");
+            const { basename, join } = require("node:path");
+            const out = join(process.env.RUNNER_TEMP, "unsigned");
+            mkdirSync(out);
+            const picked = JSON.parse(process.env.ARTIFACT_PATHS || "[]")
+              .filter((p) => /(-setup\.exe|\.AppImage)$/.test(p));
+            for (const p of picked) {
+              copyFileSync(p, join(out, basename(p)));
+              console.log(basename(p));
+            }
+            if (picked.length !== 1) {
+              console.error("::error::expected one installer, found " + picked.length);
+              process.exit(1);
+            }
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-unsigned-${{ runner.os }}
+          path: ${{ runner.temp }}/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of the job replaces what an earlier attempt uploaded.
+          overwrite: true
+      # The test CLI, for the manual exFAT drive-id check (`replica-sync-cli volume E:\`).
+      # `checksums` attaches it to the draft.
+      - name: Build the CLI (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked -p replica-sync-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: release-cli
+          path: target/release/replica-sync-cli.exe
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of the job replaces what an earlier attempt uploaded.
+          overwrite: true
 
-  # Once every file is in the draft: check latest.json and the signatures, then attach
+  # Signs the installers and writes latest.json, on a fresh runner that builds nothing: the only
+  # job with the updater key, and only in its signing step. No write token; `checksums` uploads.
+  # Keep in step with `dry-run-sign`.
+  sign:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No npm cache: nothing another run wrote is restored where the key is.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # The Tauri CLI (and the rest of the lockfile, checked against its integrity hashes),
+      # with no install script of any package run.
+      - name: Install the Tauri CLI
+        run: npm ci --ignore-scripts
+        working-directory: app
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-unsigned-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      # The only step with the key. It runs the Tauri CLI directly (see the script), no npm
+      # script and no build. Installed copies check these signatures against
+      # `plugins.updater.pubkey` in tauri.conf.json.
+      - name: Sign the installers
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash .github/scripts/sign-installers.sh "$RUNNER_TEMP/release" "${GITHUB_REF_NAME#v}"
+      # latest.json, which the updater reads from releases/latest/download once the draft is published.
+      - name: Write latest.json
+        run: node app/scripts/make-latest-json.mjs "$RUNNER_TEMP/release" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" "$RELEASE_NOTES"
+      - name: Check latest.json and the signatures
+        run: |
+          ls -l "$RUNNER_TEMP/release"
+          node app/scripts/verify-release.mjs "$RUNNER_TEMP/release" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signed
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of the job replaces what an earlier attempt uploaded.
+          overwrite: true
+
+  # Uploads the signed installers, their .sig files, latest.json and the CLI to the draft; then,
+  # from the draft as it now is, checks latest.json and the signatures again and attaches
   # SHA256SUMS.txt over every file.
   checksums:
-    needs: [draft, build]
+    needs: [draft, sign]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -157,6 +257,21 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signed
+          path: ${{ runner.temp }}/upload
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-cli
+          path: ${{ runner.temp }}/upload
+      - name: Upload to the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -l "$RUNNER_TEMP/upload"
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/upload/* --repo "$GITHUB_REPOSITORY" --clobber
       - name: Download the draft
         shell: bash
         env:
@@ -164,9 +279,10 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/assets"
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets"
-      # The two build jobs each rewrite latest.json in the draft, which can lose one platform.
-      # Fails unless it lists both, for this tag, each entry pointing at its platform's installer,
-      # and every signature verifies against the installer's bytes with the configured key.
+      # `sign` checked these files before the upload; this checks what the draft now holds.
+      # Fails unless latest.json lists both platforms, for this tag, each entry pointing at its
+      # platform's installer, and every signature verifies against the installer's bytes with
+      # the configured key.
       - name: Check latest.json and the signatures
         run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/assets" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
       - name: Attach SHA256SUMS.txt
@@ -193,11 +309,10 @@ jobs:
           echo "::error::The release dry run only runs on main (it signs with the real updater key and its artifacts are public). Start it with: gh workflow run release.yml --ref main"
           exit 1
 
-  # Dry run only (workflow_dispatch on main): the `build` job's build and updater signing,
-  # with no release. Its own jobs, so the tag path above is untouched and nothing here holds
-  # a write token. Keep the setup steps in step with `build`. tauri-action given no
-  # `releaseId` or `tagName` only builds; it gets no GITHUB_TOKEN either, so it could not
-  # upload anyway. The CLI is not built: on a tag it exists only to be attached to the release.
+  # Dry run only (workflow_dispatch on main): the `build` job's unsigned build, with no
+  # release; `dry-run-sign` signs. Its own jobs, so the tag path above is untouched and nothing
+  # here holds a write token. Keep the steps in step with `build`. The CLI is not built: on a
+  # tag it exists only to be attached to the release.
   dry-run:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     permissions:
@@ -232,15 +347,10 @@ jobs:
         working-directory: app
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         id: build
-        env:
-          # The same key as a tag build, so a wrong key or password fails here first.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app
-      # tauri-action passes a build that made no bundles when it has nothing to upload,
-      # so this fails unless there is exactly the installer and its .sig.
-      - name: Collect the installer and its signature
+          args: --config src-tauri/unsigned-build.conf.json
+      - name: Collect the installer
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.build.outputs.artifactPaths }}
@@ -248,29 +358,34 @@ jobs:
           node -e '
             const { copyFileSync, mkdirSync } = require("node:fs");
             const { basename, join } = require("node:path");
-            const out = join(process.env.RUNNER_TEMP, "dry-run");
+            const out = join(process.env.RUNNER_TEMP, "unsigned");
             mkdirSync(out);
             const picked = JSON.parse(process.env.ARTIFACT_PATHS || "[]")
-              .filter((p) => /(-setup\.exe|\.AppImage)(\.sig)?$/.test(p));
+              .filter((p) => /(-setup\.exe|\.AppImage)$/.test(p));
             for (const p of picked) {
               copyFileSync(p, join(out, basename(p)));
               console.log(basename(p));
             }
-            if (picked.length !== 2) {
-              console.error("::error::expected an installer and its .sig, found " + picked.length + " files");
+            if (picked.length !== 1) {
+              console.error("::error::expected one installer, found " + picked.length);
               process.exit(1);
             }
           '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-dry-run-${{ runner.os }}
-          path: ${{ runner.temp }}/dry-run/
+          name: dry-run-unsigned-${{ runner.os }}
+          path: ${{ runner.temp }}/unsigned/
           if-no-files-found: error
           retention-days: 1
+          # A re-run of the job replaces what an earlier attempt uploaded.
+          overwrite: true
 
-  # Dry run only: both platforms' installers are there, each with a .sig that verifies against
-  # the installer's bytes with the configured key.
-  dry-run-check:
+  # Dry run only: the `sign` job with the real key, for the version in tauri.conf.json, with no
+  # release. Fails unless latest.json lists both platforms for that version, each entry pointing
+  # at its platform's installer, and every signature verifies against the installer's bytes with
+  # the configured key. Keeps the installers, their .sig files and latest.json as the
+  # `release-dry-run` artifact for one day. Keep in step with `sign`.
+  dry-run-sign:
     needs: dry-run
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     permissions:
@@ -283,12 +398,36 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+      - name: Install the Tauri CLI
+        run: npm ci --ignore-scripts
+        working-directory: app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-dry-run-*
+          pattern: dry-run-unsigned-*
           merge-multiple: true
-          path: ${{ runner.temp }}/dry-run
-      - name: Check the installers and the signatures
+          path: ${{ runner.temp }}/release
+      - name: The tag a release of this version would have
+        shell: bash
+        run: echo "TAG=v$(jq -r .version app/src-tauri/tauri.conf.json)" >> "$GITHUB_ENV"
+      # The only step with the key; the same key as a tag build, so a wrong key or password
+      # fails here first.
+      - name: Sign the installers
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bash .github/scripts/sign-installers.sh "$RUNNER_TEMP/release" "${TAG#v}"
+      - name: Write latest.json
+        run: node app/scripts/make-latest-json.mjs "$RUNNER_TEMP/release" "$TAG" "$GITHUB_REPOSITORY" "$RELEASE_NOTES"
+      - name: Check latest.json and the signatures
         run: |
-          ls -l "$RUNNER_TEMP/dry-run"
-          node app/scripts/verify-release.mjs --dry-run "$RUNNER_TEMP/dry-run" app/src-tauri/tauri.conf.json
+          ls -l "$RUNNER_TEMP/release"
+          node app/scripts/verify-release.mjs "$RUNNER_TEMP/release" "$TAG" app/src-tauri/tauri.conf.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of the job replaces what an earlier attempt uploaded.
+          overwrite: true
