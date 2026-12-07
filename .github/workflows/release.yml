@@ -2,6 +2,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A dry run (`gh workflow run release.yml`, on main only): the `dry-run` jobs below
+  # build and sign the installers as a tag would, check them and keep them as a one-day
+  # artifact. No release is created or changed and no job gets a write token. Only on
+  # main because it signs with the real updater key and the artifacts of a public repo
+  # are public; a dispatch from another ref fails in `dry-run-ref`.
+  workflow_dispatch:
 
 # Nothing by default; only the jobs that create or fill the draft release get
 # a write token, and only after the read-only `gate` job passes.
@@ -16,7 +22,10 @@ jobs:
   # This file and the script run as they are in the tagged commit, so the gate guards
   # only tags on commits that carry it, not every `v*` tag. A tag ruleset and a protected
   # environment for the signing secrets are the owner's complementary controls.
+  # Only on a tag push: in a dry run it is skipped, and with it `draft`, `build` and
+  # `checksums`, which need it and keep the default `success()` condition.
   gate:
+    if: github.event_name == 'push'
     permissions:
       contents: read
       actions: read
@@ -169,3 +178,115 @@ jobs:
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+
+  # A dispatch from any ref but main: fail loudly instead of skipping every job in silence.
+  # No checkout, no token use, no secrets.
+  dry-run-ref:
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: The dry run only runs on main
+        shell: bash
+        run: |
+          echo "::error::The release dry run only runs on main (it signs with the real updater key and its artifacts are public). Start it with: gh workflow run release.yml --ref main"
+          exit 1
+
+  # Dry run only (workflow_dispatch on main): the `build` job's build and updater signing,
+  # with no release. Its own jobs, so the tag path above is untouched and nothing here holds
+  # a write token. Keep the setup steps in step with `build`. tauri-action given no
+  # `releaseId` or `tagName` only builds; it gets no GITHUB_TOKEN either, so it could not
+  # upload anyway. The CLI is not built: on a tag it exists only to be attached to the release.
+  dry-run:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Not `v0-release` or a key it starts with: a tag build never restores what a dry run wrote.
+          prefix-key: v0-dry-run
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm ci
+        working-directory: app
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        id: build
+        env:
+          # The same key as a tag build, so a wrong key or password fails here first.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: app
+      # tauri-action passes a build that made no bundles when it has nothing to upload,
+      # so this fails unless there is exactly the installer and its .sig.
+      - name: Collect the installer and its signature
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.build.outputs.artifactPaths }}
+        run: |
+          node -e '
+            const { copyFileSync, mkdirSync } = require("node:fs");
+            const { basename, join } = require("node:path");
+            const out = join(process.env.RUNNER_TEMP, "dry-run");
+            mkdirSync(out);
+            const picked = JSON.parse(process.env.ARTIFACT_PATHS || "[]")
+              .filter((p) => /(-setup\.exe|\.AppImage)(\.sig)?$/.test(p));
+            for (const p of picked) {
+              copyFileSync(p, join(out, basename(p)));
+              console.log(basename(p));
+            }
+            if (picked.length !== 2) {
+              console.error("::error::expected an installer and its .sig, found " + picked.length + " files");
+              process.exit(1);
+            }
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run-${{ runner.os }}
+          path: ${{ runner.temp }}/dry-run/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Dry run only: both platforms' installers are there, each with a .sig by the configured key.
+  dry-run-check:
+    needs: dry-run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-dry-run-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dry-run
+      - name: Check the installers and the signatures
+        run: |
+          ls -l "$RUNNER_TEMP/dry-run"
+          node app/scripts/verify-release.mjs --dry-run "$RUNNER_TEMP/dry-run" app/src-tauri/tauri.conf.json

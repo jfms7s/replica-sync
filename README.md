@@ -42,6 +42,17 @@ npm run tauri dev                      # run the app
 
 `app/src/i18n/codes.json` is generated from Rust: after adding a reason or error code, run `UPDATE_CODES=1 cargo test -p replica-sync-app-state codes_json` and add the new keys to `en.json` and `pt-PT.json`. The permission tests refuse to run as root.
 
+## Release
+
+A `v*` tag on `main` runs `.github/workflows/release.yml`, which builds the installers into a draft release once the tagged commit's `ci` run has passed. To check the installer build and the updater signing without a tag, start a dry run. It runs on `main` only, because it signs with the real updater key and the artifacts of this public repo are public; started from another branch it fails at once:
+
+```bash
+gh workflow run release.yml --ref main
+gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+```
+
+It builds and signs the Windows setup `.exe` and the Linux AppImage as a tag would, checks that each has a `.sig` by the key in `plugins.updater.pubkey`, and keeps them as the `release-dry-run-Windows` and `release-dry-run-Linux` artifacts for one day. It creates no release and uploads nothing to one.
+
 ## Mutation testing
 
 [cargo-mutants](https://mutants.rs/) 27.1.0 checks that the tests fail when the engine code changes. The settings are in `.cargo/mutants.toml`:
