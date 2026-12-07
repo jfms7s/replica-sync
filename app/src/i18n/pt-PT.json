@@ -230,6 +230,7 @@
   "error.pair.tooManyReplicas": "Um par pode ter no máximo dois discos de cópia.",
   "error.pair.lastReplica": "Um par precisa de pelo menos um disco de cópia.",
   "error.pair.replicaNotFound": "Este par não tem o disco de cópia número {index}.",
+  "error.pair.overlapsAnother": "Este par e o par {name} partilham uma pasta: uma pasta de cópia de um é a mesma, está dentro ou contém uma pasta do outro. Escolha pastas separadas.",
   "error.pair.badRule": "O padrão \"{pattern}\" não é válido: {detail}",
   "error.pair.notFound": "Este par já não existe.",
   "error.pair.foldersRequired": "Escolha as duas pastas.",

@@ -179,6 +179,9 @@ pub enum PairError {
     LastReplica,
     #[error("the pair has no backup disk number {0}")]
     NoSuchReplica(usize),
+    /// Holds the other pair's name.
+    #[error("a backup folder is the same as, or nested with, a folder of the pair {0}")]
+    OverlapsAnother(String),
     #[error(transparent)]
     Rule(#[from] RuleError),
     #[error(transparent)]
@@ -385,6 +388,23 @@ pub fn resolve_replica(
     resolve_side(replica_side(pair, replica)?, SideKind::Replica, volumes)
 }
 
+/// `side`'s folder in canonical form, for comparing; `None` while its drive is
+/// away or the folder is missing, as it then can't be checked.
+fn present_root(
+    side: &Side,
+    kind: SideKind,
+    volumes: &dyn Volumes,
+) -> Result<Option<PathBuf>, PairError> {
+    match resolve_side(side, kind, volumes) {
+        Ok(root) => Ok(Some(canonical(&root)?)),
+        Err(ResolveError::NotConnected { .. } | ResolveError::FolderMissing(_)) => Ok(None),
+        Err(ResolveError::Io(e)) => Err(PairError::Io(e)),
+        Err(e @ (ResolveError::WrongVolume(_) | ResolveError::NoSuchReplica(_))) => {
+            unreachable!("resolve_side neither checks the drive nor picks a disk: {e}")
+        }
+    }
+}
+
 /// Refuses `new_path` when it is the same folder as `other`, or nested with it.
 /// While `other` is away it can't be checked; resolve checks again.
 fn check_against(
@@ -393,14 +413,61 @@ fn check_against(
     kind: SideKind,
     volumes: &dyn Volumes,
 ) -> Result<(), PairError> {
-    match resolve_side(other, kind, volumes) {
-        Ok(other_path) => check_folders(new_path, &canonical(&other_path)?),
-        Err(ResolveError::NotConnected { .. } | ResolveError::FolderMissing(_)) => Ok(()),
-        Err(ResolveError::Io(e)) => Err(PairError::Io(e)),
-        Err(e @ (ResolveError::WrongVolume(_) | ResolveError::NoSuchReplica(_))) => {
-            unreachable!("resolve_side neither checks the drive nor picks a disk: {e}")
+    match present_root(other, kind, volumes)? {
+        Some(other_path) => check_folders(new_path, &other_path),
+        None => Ok(()),
+    }
+}
+
+/// The folders of `pair` that can be found now (see [`present_root`]), each
+/// with its side.
+fn present_roots(
+    pair: &Pair,
+    volumes: &dyn Volumes,
+) -> Result<Vec<(SideKind, PathBuf)>, PairError> {
+    let sides = std::iter::once((SideKind::Source, &pair.source))
+        .chain(pair.replicas.iter().map(|r| (SideKind::Replica, &r.side)));
+    let mut roots = Vec::new();
+    for (kind, side) in sides {
+        if let Some(root) = present_root(side, kind, volumes)? {
+            roots.push((kind, root));
         }
     }
+    Ok(roots)
+}
+
+/// Whether two pairs' folders clash: a backup folder of either is the same as,
+/// or nested with, any folder of the other. Each pair's sync would then see the
+/// other's files as extra and move them to its trash. Two sources may overlap:
+/// a sync only reads its source.
+fn roots_clash(a: &[(SideKind, PathBuf)], b: &[(SideKind, PathBuf)]) -> bool {
+    a.iter().any(|(a_kind, a_root)| {
+        b.iter().any(|(b_kind, b_root)| {
+            (*a_kind == SideKind::Replica || *b_kind == SideKind::Replica)
+                && crate::safety::nesting(a_root, b_root).is_some()
+        })
+    })
+}
+
+/// Refuses `pair` when its folders clash with those of one of `others` (see
+/// [`roots_clash`]); `others` must not include `pair` itself. Folders whose
+/// drive is away or that are missing can't be checked and are skipped, so this
+/// is checked again right before Apply.
+pub fn check_other_pairs<'a>(
+    pair: &Pair,
+    others: impl IntoIterator<Item = &'a Pair>,
+    volumes: &dyn Volumes,
+) -> Result<(), PairError> {
+    let mine = present_roots(pair, volumes)?;
+    if mine.is_empty() {
+        return Ok(());
+    }
+    for other in others {
+        if roots_clash(&mine, &present_roots(other, volumes)?) {
+            return Err(PairError::OverlapsAnother(other.name.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Checks a new backup folder against the source and the other backup disks.
@@ -1545,6 +1612,26 @@ mod tests {
         let r = relink_source(&mut p, &t.path().join("diskB/Backup/Photos"), true, &v);
         assert!(matches!(r, Err(PairError::SameFolder)), "{r:?}");
         assert_eq!(p, before);
+    }
+
+    #[test]
+    fn pairs_clash_when_a_backup_folder_meets_any_folder_of_the_other() {
+        use SideKind::{Replica, Source};
+        let r = |kind, p: &str| vec![(kind, PathBuf::from(p))];
+        let cases = [
+            (r(Replica, "/b/x"), r(Replica, "/b/x"), true),
+            (r(Replica, "/b/x/y"), r(Replica, "/b/x"), true),
+            (r(Replica, "/b"), r(Replica, "/b/x"), true),
+            (r(Replica, "/a/src/bk"), r(Source, "/a/src"), true),
+            (r(Source, "/b/x/docs"), r(Replica, "/b/x"), true),
+            (r(Source, "/a/src"), r(Source, "/a/src"), false),
+            (r(Source, "/a/src/2024"), r(Source, "/a"), false),
+            (r(Replica, "/b/x"), r(Replica, "/b/xy"), false),
+        ];
+        for (a, b, clash) in cases {
+            assert_eq!(roots_clash(&a, &b), clash, "{a:?} vs {b:?}");
+            assert_eq!(roots_clash(&b, &a), clash, "{b:?} vs {a:?}");
+        }
     }
 
     #[test]

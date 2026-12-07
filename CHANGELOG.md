@@ -13,6 +13,9 @@ Notable changes to replica-sync. Releases are built from `v*` tags into draft Gi
 ### Changed
 - One installer per OS: the release builds the Windows setup `.exe` (NSIS, per-user, the format the updater installs) and the Linux AppImage. The `.msi` and the `.deb` are gone; uninstall an `.msi` install before running the setup `.exe`.
 
+### Fixed
+- Two pairs can no longer share a backup folder, or put a backup folder inside (or around) a folder of another pair: each sync would have moved the other pair's files to its trash. Saving, re-linking or adding a backup disk is refused with "This pair and the pair … share a folder", and a sync refuses to start if the folders came to overlap later (a drive mounted elsewhere). Two pairs may still back up the same or nested sources to separate backup folders. A folder whose drive is away is checked when it is back.
+
 ## 0.8.0 — 2026-11-04
 
 Supersedes the unpublished 0.7.0 draft (and through it 0.6.0 and earlier) and includes all of their changes (below). Like them, not yet checked on a real Windows PC with an exFAT/FAT32 stick; the release stays a draft until the owner does. **Not checked on a real second backup disk either:** rotating replicas, find, size sort and the Update details were tested in the engine and the UI tests, not by hand.

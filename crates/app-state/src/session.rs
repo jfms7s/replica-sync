@@ -394,6 +394,7 @@ impl Session {
                 pair
             }
         };
+        self.check_other_pairs(&pair, volumes)?;
         let before = self.store.pairs.clone();
         self.store.upsert(pair.clone());
         self.save_or_roll_back(before)?;
@@ -424,7 +425,7 @@ impl Session {
         allow_same_volume: bool,
         volumes: &dyn Volumes,
     ) -> Result<Pair, AppError> {
-        self.edit_pair(id, |pair| match side {
+        self.edit_pair(id, Some(volumes), |pair| match side {
             SideKind::Source => pairs::relink_source(pair, folder, allow_same_volume, volumes),
             SideKind::Replica => {
                 pairs::relink_replica(pair, FIRST_REPLICA, folder, allow_same_volume, volumes)
@@ -442,7 +443,7 @@ impl Session {
         allow_same_volume: bool,
         volumes: &dyn Volumes,
     ) -> Result<Pair, AppError> {
-        self.edit_pair(id, |pair| {
+        self.edit_pair(id, Some(volumes), |pair| {
             pairs::relink_replica(pair, replica, folder, allow_same_volume, volumes)
         })
     }
@@ -455,14 +456,23 @@ impl Session {
         allow_same_volume: bool,
         volumes: &dyn Volumes,
     ) -> Result<Pair, AppError> {
-        self.edit_pair(id, |pair| {
+        self.edit_pair(id, Some(volumes), |pair| {
             pairs::add_replica(pair, folder, allow_same_volume, volumes)
         })
     }
 
     /// Removes backup disk `replica` and its history; the last one stays.
+    /// Not checked against other pairs: removing a disk adds no folder, and
+    /// may be how a clash is undone.
     pub fn remove_replica(&mut self, id: &str, replica: usize) -> Result<Pair, AppError> {
-        self.edit_pair(id, |pair| pairs::remove_replica(pair, replica))
+        self.edit_pair(id, None, |pair| pairs::remove_replica(pair, replica))
+    }
+
+    /// Refuses `pair` when its folders clash with another saved pair's (see
+    /// [`pairs::check_other_pairs`]).
+    fn check_other_pairs(&self, pair: &Pair, volumes: &dyn Volumes) -> Result<(), AppError> {
+        let others = self.store.pairs.iter().filter(|p| p.id != pair.id);
+        Ok(pairs::check_other_pairs(pair, others, volumes)?)
     }
 
     /// Changes a copy of the pair, then stores it and drops a preview that no
@@ -477,14 +487,20 @@ impl Session {
         Ok(())
     }
 
+    /// With `check_overlap`, the changed pair is also checked against the
+    /// other pairs on those drives.
     fn edit_pair(
         &mut self,
         id: &str,
+        check_overlap: Option<&dyn Volumes>,
         edit: impl FnOnce(&mut Pair) -> Result<(), pairs::PairError>,
     ) -> Result<Pair, AppError> {
         self.ensure_idle()?;
         let mut pair = self.pair(id)?.clone();
         edit(&mut pair)?;
+        if let Some(volumes) = check_overlap {
+            self.check_other_pairs(&pair, volumes)?;
+        }
         let before = self.store.pairs.clone();
         self.store.upsert(pair.clone());
         self.save_or_roll_back(before)?;
@@ -777,6 +793,9 @@ impl Session {
         }
         pairs::verify_source(pair, &c.resolved, volumes)?;
         pairs::verify_replica(pair, c.replica, &c.resolved, volumes)?;
+        // A drive mounted elsewhere, or a folder re-linked outside the app,
+        // can make two pairs clash after they were saved.
+        self.check_other_pairs(pair, volumes)?;
         Ok(())
     }
 
@@ -1889,6 +1908,159 @@ mod tests {
             ..bad
         };
         assert_eq!(w.s.save_pair(bad, &w.v).err().unwrap().code, "pair.badRule");
+    }
+
+    impl World {
+        /// Saves a new pair "Docs" from `src` to `rep` (paths under the temp
+        /// folder, created here); disk C is mounted at `diskC`.
+        fn add_pair(&mut self, src: &str, rep: &str) -> Result<Pair, AppError> {
+            fs::create_dir_all(self.t.path().join("diskC")).unwrap();
+            self.v.mount("C", &self.t.path().join("diskC"));
+            for d in [src, rep] {
+                fs::create_dir_all(self.t.path().join(d)).unwrap();
+            }
+            let input = PairInput {
+                id: None,
+                name: "Docs".into(),
+                source: Some(self.t.path().join(src)),
+                replica: Some(self.t.path().join(rep)),
+                user_rules: vec![],
+                trash_days: 30,
+                allow_same_volume: false,
+            };
+            self.s.save_pair(input, &self.v)
+        }
+    }
+
+    /// `world()` has "Photos": diskA/Photos → diskB/Backup.
+    fn assert_overlaps(r: Result<Pair, AppError>, w: &World) {
+        let e = r.expect_err("an overlapping pair is refused");
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert_eq!(e.params["name"], "Photos");
+        assert_eq!(w.s.pairs().len(), 1, "nothing was saved");
+    }
+
+    #[test]
+    fn a_backup_folder_shared_with_another_pair_is_refused() {
+        let mut w = world();
+        let r = w.add_pair("diskC/Docs", "diskB/Backup");
+        assert_overlaps(r, &w);
+    }
+
+    #[test]
+    fn a_backup_folder_nested_with_another_pairs_backup_is_refused_both_ways() {
+        let mut w = world();
+        let r = w.add_pair("diskC/Docs", "diskB/Backup/Docs");
+        assert_overlaps(r, &w);
+        let r = w.add_pair("diskC/Docs", "diskB");
+        assert_overlaps(r, &w);
+    }
+
+    #[test]
+    fn a_backup_folder_inside_another_pairs_source_is_refused() {
+        let mut w = world();
+        let r = w.add_pair("diskC/Docs", "diskA/Photos/Backup");
+        assert_overlaps(r, &w);
+    }
+
+    #[test]
+    fn a_source_inside_another_pairs_backup_is_refused() {
+        let mut w = world();
+        let r = w.add_pair("diskB/Backup/Docs", "diskC/Backup");
+        assert_overlaps(r, &w);
+    }
+
+    #[test]
+    fn pairs_may_share_or_nest_sources_when_their_backups_are_separate() {
+        let mut w = world();
+        w.add_pair("diskA/Photos", "diskC/Backup").unwrap();
+        w.add_pair("diskA/Photos/2024", "diskC/Other").unwrap();
+        w.add_pair("diskA", "diskC/Whole").unwrap();
+        assert_eq!(w.s.pairs().len(), 4);
+    }
+
+    #[test]
+    fn editing_a_pair_is_not_refused_by_its_own_folders() {
+        let mut w = world();
+        w.add_pair("diskC/Docs", "diskB/Docs").unwrap();
+        let input = PairInput {
+            id: Some(w.id.clone()),
+            name: "Renamed".into(),
+            source: Some(w.src()),
+            replica: Some(w.rep()),
+            user_rules: vec![],
+            trash_days: 30,
+            allow_same_volume: false,
+        };
+        assert_eq!(w.s.save_pair(input.clone(), &w.v).unwrap().name, "Renamed");
+        let unchanged = PairInput {
+            source: None,
+            replica: None,
+            ..input
+        };
+        w.s.save_pair(unchanged, &w.v).unwrap();
+    }
+
+    #[test]
+    fn a_pair_whose_drive_is_away_does_not_block_saving() {
+        let mut w = world();
+        // Docs backs up to disk D, mounted at `shared`; D is then unplugged
+        // and disk E is mounted at the same place.
+        let shared = w.t.path().join("shared");
+        fs::create_dir_all(shared.join("Backup")).unwrap();
+        w.v.mount("D", &shared);
+        w.add_pair("diskC/Docs", "shared/Backup").unwrap();
+        w.v.unmount("D");
+        w.v.mount("E", &shared);
+        let input = PairInput {
+            id: Some(w.id.clone()),
+            name: "Photos".into(),
+            source: None,
+            replica: Some(shared.join("Backup")),
+            user_rules: vec![],
+            trash_days: 30,
+            allow_same_volume: false,
+        };
+        let p = w.s.save_pair(input, &w.v).unwrap();
+        assert_eq!(p.replicas()[0].side.volume_id, "E");
+    }
+
+    #[test]
+    fn relinking_or_adding_a_disk_onto_another_pairs_folder_is_refused() {
+        let mut w = world();
+        w.add_pair("diskC/Docs", "diskB/Docs").unwrap();
+        let docs = w.t.path().join("diskC/Docs");
+        let e = w.s.add_replica(&w.id, &docs, false, &w.v).unwrap_err();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        let e = w.s.relink(&w.id, SideKind::Replica, &docs, false, &w.v);
+        assert_eq!(e.unwrap_err().code, "pair.overlapsAnother");
+        let backup = w.t.path().join("diskB/Docs/Photos");
+        fs::create_dir_all(&backup).unwrap();
+        // On the backup's drive, so the same-drive question is answered.
+        let e = w.s.relink(&w.id, SideKind::Source, &backup, true, &w.v);
+        assert_eq!(e.unwrap_err().code, "pair.overlapsAnother");
+        assert_eq!(w.s.pair(&w.id).unwrap().source.volume_id, "A");
+        assert_eq!(w.s.pair(&w.id).unwrap().replicas().len(), 1);
+    }
+
+    #[test]
+    fn apply_refuses_to_begin_when_another_pair_overlaps_by_then() {
+        let mut w = world();
+        // Docs backs up to disk D, at first mounted on its own.
+        fs::create_dir_all(w.t.path().join("diskD/Backup")).unwrap();
+        w.v.mount("D", &w.t.path().join("diskD"));
+        w.add_pair("diskC/Docs", "diskD/Backup").unwrap();
+        write(&w.src(), "a.txt", b"a");
+        w.scan();
+        // Disk D turns up mounted inside Photos' backup folder.
+        let inside = w.rep().join("mnt");
+        fs::create_dir_all(inside.join("Backup")).unwrap();
+        w.v.mount("D", &inside);
+        let e = w.s.begin_apply(&w.v).err().unwrap();
+        assert_eq!(e.code, "pair.overlapsAnother", "{e:?}");
+        assert_eq!(e.params["name"], "Docs");
+        assert!(!w.s.is_applying());
+        assert!(!w.rep().join("a.txt").exists());
     }
 
     #[test]

@@ -230,6 +230,7 @@
   "error.pair.tooManyReplicas": "A pair can have at most two backup disks.",
   "error.pair.lastReplica": "A pair needs at least one backup disk.",
   "error.pair.replicaNotFound": "This pair has no backup disk number {index}.",
+  "error.pair.overlapsAnother": "This pair and the pair {name} share a folder: a backup folder of one is the same as, inside or around a folder of the other. Pick separate folders.",
   "error.pair.badRule": "The skip pattern \"{pattern}\" isn't valid: {detail}",
   "error.pair.notFound": "This pair no longer exists.",
   "error.pair.foldersRequired": "Choose both folders.",
