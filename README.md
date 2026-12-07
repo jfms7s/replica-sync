@@ -51,7 +51,9 @@ gh workflow run release.yml --ref main
 gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
 ```
 
-It builds and signs the Windows setup `.exe` and the Linux AppImage as a tag would, checks that each has a `.sig` by the key in `plugins.updater.pubkey`, and keeps them as the `release-dry-run-Windows` and `release-dry-run-Linux` artifacts for one day. It creates no release and uploads nothing to one.
+It builds the Windows setup `.exe` and the Linux AppImage unsigned, then signs them and writes `latest.json` as a tag would, checks that `latest.json` names both installers for the version in `tauri.conf.json` at the repo's own release download urls, and that every signature verifies against its installer with the key in `plugins.updater.pubkey` and was made for that version, and keeps the lot as the `release-dry-run` artifact for one day. It creates no release and uploads nothing to one.
+
+The updater key (`TAURI_SIGNING_PRIVATE_KEY` and its password) is in the environment of one step only: the signing step of the `sign` job (`dry-run-sign` in a dry run), which runs on a fresh runner, builds nothing and runs the Tauri CLI installed with `npm ci --ignore-scripts` (`.github/scripts/sign-installers.sh`). The builds run with no key and no write token; the signing job fails if their artifacts hold anything but the two installers, and hands on only the installers, their `.sig` files and `latest.json`, which `app/scripts/make-latest-json.mjs` writes from the `.sig` files.
 
 ## Mutation testing
 
