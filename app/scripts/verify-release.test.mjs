@@ -1,6 +1,9 @@
-// The fixtures were made by `tauri signer` with two throwaway keys: pubkey.txt is the one that
-// signed good/, wrong-key.sig comes from the other.
+// The fixtures were made by `tauri signer` with two throwaway keys (whose private halves were not
+// kept): pubkey.txt is the one that signed good/, wrong-key.sig comes from the other. They pin the
+// real format: good/ passes only because its signatures verify against its files' bytes. The
+// other cases build minisign files with a key made in the test (`minisignKey` below).
 import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -47,8 +50,22 @@ describe('verify-release', () => {
   });
 
   it('fails when a .sig file was made by another key', () => {
-    expect(verifyRelease({ dir: release({ [exeSig]: 'wrong-key.sig' }), tag: 'v1.2.3', pubkey }))
-      .toEqual([`${exeSig} is signed by key 8457304E0F110A0E, not the configured 7441F72D0D7D9714`]);
+    expect(verifyRelease({ dir: release({ [exeSig]: 'wrong-key.sig' }), tag: 'v1.2.3', pubkey })).toEqual([
+      `${exeSig} is signed by key 8457304E0F110A0E, not the configured 7441F72D0D7D9714`,
+      `latest.json windows-x86_64 has a signature that is not the one in ${exeSig}`,
+      `latest.json windows-x86_64-nsis has a signature that is not the one in ${exeSig}`,
+    ]);
+  });
+
+  it('fails when the real installer is not the file the real signature was made over', () => {
+    const d = release();
+    writeFileSync(join(d, 'replica-sync_1.2.3_x64-setup.exe'), 'placeholder for the Windows installeR\n');
+    const exe = 'replica-sync_1.2.3_x64-setup.exe';
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([
+      `${exeSig} does not verify against the bytes of ${exe} with key 7441F72D0D7D9714`,
+      `latest.json windows-x86_64 does not verify against the bytes of ${exe} with key 7441F72D0D7D9714`,
+      `latest.json windows-x86_64-nsis does not verify against the bytes of ${exe} with key 7441F72D0D7D9714`,
+    ]);
   });
 
   it('fails when latest.json is signed by another key or names an asset the release lacks', () => {
@@ -59,6 +76,7 @@ describe('verify-release', () => {
     writeFileSync(join(d, 'latest.json'), JSON.stringify(latest));
     expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([
       'latest.json windows-x86_64 is signed by key 8457304E0F110A0E, not the configured 7441F72D0D7D9714',
+      `latest.json windows-x86_64 has a signature that is not the one in ${exeSig}`,
       'latest.json linux-x86_64 url "https://github.com/example/replica-sync/releases/download/v1.2.3/gone.AppImage" names no asset in the release',
     ]);
   });
@@ -130,5 +148,167 @@ describe('verify-release, dry run', () => {
     const r = spawnSync(process.execPath, [script, '--dry-run'], { encoding: 'utf8' });
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('usage:');
+  });
+});
+
+const b64 = (bytes) => Buffer.from(bytes).toString('base64');
+
+/**
+ * A throwaway minisign key, written as `tauri signer` writes one: `pubkey` is the base64 of the
+ * public key file, `sign` returns the base64 of a signature file. `id` (8 bytes) defaults to random.
+ */
+const minisignKey = (id = randomBytes(8)) => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(12);
+  const hex = Buffer.from(id).reverse().toString('hex').toUpperCase();
+  return {
+    id,
+    hex,
+    pubkey: b64(`untrusted comment: minisign public key: ${hex}\n${b64(Buffer.concat([Buffer.from('Ed'), id, raw]))}\n`),
+    /** `ED` signs the BLAKE2b-512 digest of `data` (what Tauri makes), `Ed` the bytes (legacy). */
+    sign(data, { algorithm = 'ED', trusted = 'timestamp:1796607599\tfile:installer\tversion:1.2.3' } = {}) {
+      const signed = algorithm === 'ED' ? createHash('blake2b512').update(data).digest() : Buffer.from(data);
+      const signature = sign(null, signed, privateKey);
+      const global = sign(null, Buffer.concat([signature, Buffer.from(trusted)]), privateKey);
+      const blob = Buffer.concat([Buffer.from(algorithm), id, signature]);
+      return b64(`untrusted comment: signature from tauri secret key\n${b64(blob)}\ntrusted comment: ${trusted}\n${b64(global)}\n`);
+    },
+  };
+};
+
+/** `sig` (a base64 signature file) with its text lines passed through `edit`. */
+const editLines = (sig, edit) => b64(edit(Buffer.from(sig, 'base64').toString('utf8').split('\n')).join('\n'));
+
+describe('verify-release, signatures against the bytes', () => {
+  const exe = 'replica-sync_1.2.3_x64-setup.exe';
+  const appImage = 'replica-sync_1.2.3_amd64.AppImage';
+  const url = (name) => `https://github.com/example/replica-sync/releases/download/v1.2.3/${name}`;
+  const key = minisignKey();
+
+  /** Both installers and their .sig files by `key`, plus latest.json unless `bundlesOnly`. */
+  const signed = ({ bundlesOnly = false, algorithm = 'ED' } = {}) => {
+    dir = mkdtempSync(join(tmpdir(), 'verify-release-'));
+    const platforms = {};
+    for (const [name, entries] of [[exe, ['windows-x86_64', 'windows-x86_64-nsis']], [appImage, ['linux-x86_64', 'linux-x86_64-appimage']]]) {
+      const bytes = randomBytes(3000);
+      const signature = key.sign(bytes, { algorithm });
+      writeFileSync(join(dir, name), bytes);
+      writeFileSync(join(dir, `${name}.sig`), signature);
+      for (const p of entries) platforms[p] = { signature, url: url(name) };
+    }
+    if (!bundlesOnly) writeFileSync(join(dir, 'latest.json'), JSON.stringify({ version: '1.2.3', platforms }));
+    return dir;
+  };
+  const sigOf = (d, name) => readFileSync(join(d, `${name}.sig`), 'utf8');
+  const editLatest = (d, edit) => {
+    const latest = JSON.parse(readFileSync(join(d, 'latest.json'), 'utf8'));
+    edit(latest.platforms);
+    writeFileSync(join(d, 'latest.json'), JSON.stringify(latest));
+  };
+
+  it('passes signatures by the key over the files, in both modes', () => {
+    expect(verifyRelease({ dir: signed(), tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([]);
+    expect(verifyBundles({ dir: signed({ bundlesOnly: true }), pubkey: key.pubkey })).toEqual([]);
+  });
+
+  it('passes legacy (not prehashed) signatures', () => {
+    expect(verifyRelease({ dir: signed({ algorithm: 'Ed' }), tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([]);
+  });
+
+  it('fails a .sig made over other bytes, in a dry run too', () => {
+    const d = signed({ bundlesOnly: true });
+    writeFileSync(join(d, `${exe}.sig`), key.sign(Buffer.from('an older build')));
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey }))
+      .toEqual([`${exe}.sig does not verify against the bytes of ${exe} with key ${key.hex}`]);
+  });
+
+  it('fails a .sig made by another key', () => {
+    const d = signed({ bundlesOnly: true });
+    const other = minisignKey();
+    writeFileSync(join(d, `${exe}.sig`), other.sign(readFileSync(join(d, exe))));
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey }))
+      .toEqual([`${exe}.sig is signed by key ${other.hex}, not the configured ${key.hex}`]);
+  });
+
+  it('fails a .sig made by another key that carries the same key id', () => {
+    const d = signed({ bundlesOnly: true });
+    writeFileSync(join(d, `${exe}.sig`), minisignKey(key.id).sign(readFileSync(join(d, exe))));
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey }))
+      .toEqual([`${exe}.sig does not verify against the bytes of ${exe} with key ${key.hex}`]);
+  });
+
+  it('fails a .sig whose trusted comment was changed after signing', () => {
+    const d = signed({ bundlesOnly: true });
+    const tampered = editLines(sigOf(d, appImage), (l) => l.map((line) => line.replace('version:1.2.3', 'version:9.9.9')));
+    writeFileSync(join(d, `${appImage}.sig`), tampered);
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey }))
+      .toEqual([`${appImage}.sig has a trusted comment that key ${key.hex} did not sign`]);
+  });
+
+  it('fails a .sig with no file beside it', () => {
+    const d = signed({ bundlesOnly: true });
+    writeFileSync(join(d, 'gone.exe.sig'), key.sign(Buffer.from('gone')));
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey })).toEqual(['gone.exe.sig has no gone.exe beside it']);
+  });
+
+  it('fails a latest.json signature that is not the .sig file, even one that verifies', () => {
+    const d = signed();
+    const again = key.sign(readFileSync(join(d, exe)), { trusted: 'timestamp:1796607600\tfile:installer\tversion:1.2.3' });
+    editLatest(d, (p) => { p['windows-x86_64-nsis'].signature = again; });
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey }))
+      .toEqual([`latest.json windows-x86_64-nsis has a signature that is not the one in ${exe}.sig`]);
+  });
+
+  it('fails a latest.json signature that does not verify against the installer its url names', () => {
+    const d = signed();
+    editLatest(d, (p) => { p['linux-x86_64'].url = url(exe); });
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([
+      `latest.json linux-x86_64 does not verify against the bytes of ${exe} with key ${key.hex}`,
+      `latest.json linux-x86_64 has a signature that is not the one in ${exe}.sig`,
+    ]);
+  });
+
+  it('reports unreadable signatures by name instead of throwing', () => {
+    const d = signed();
+    const good = sigOf(d, exe);
+    writeFileSync(join(d, `${exe}.sig`), 'not base64 at all!');
+    writeFileSync(join(d, `${appImage}.sig`), editLines(good, (l) => l.slice(0, 2)));
+    editLatest(d, (p) => {
+      p['windows-x86_64'].signature = editLines(good, (l) => [l[0], l[1].slice(0, 20), ...l.slice(2)]);
+      p['linux-x86_64'].signature = b64('garbage');
+    });
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([
+      `${appImage}.sig is not a readable signature (no trusted comment line)`,
+      `${exe}.sig is not a readable signature (the text is not base64)`,
+      'latest.json windows-x86_64 is not a readable signature (the signature line is 15 bytes, not 74)',
+      `latest.json windows-x86_64 has a signature that is not the one in ${exe}.sig`,
+      'latest.json linux-x86_64 is not a readable signature (not a minisign file)',
+      `latest.json linux-x86_64 has a signature that is not the one in ${appImage}.sig`,
+      `latest.json windows-x86_64-nsis has a signature that is not the one in ${exe}.sig`,
+      `latest.json linux-x86_64-appimage has a signature that is not the one in ${appImage}.sig`,
+    ]);
+  });
+
+  it('reports an unreadable configured key instead of throwing', () => {
+    expect(verifyBundles({ dir: signed({ bundlesOnly: true }), pubkey: b64('untrusted comment: x\nAAAA\n') }))
+      .toEqual(['the configured public key is not readable (the key line is 3 bytes, not 42)']);
+  });
+
+  it('fails from the command line when a signature does not verify', () => {
+    const d = signed();
+    const confDir = mkdtempSync(join(tmpdir(), 'verify-release-conf-'));
+    const conf = join(confDir, 'tauri.conf.json');
+    writeFileSync(conf, JSON.stringify({ plugins: { updater: { pubkey: key.pubkey } } }));
+    try {
+      const ok = spawnSync(process.execPath, [script, d, 'v1.2.3', conf], { encoding: 'utf8' });
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain(`every signature verified with key ${key.hex}`);
+      writeFileSync(join(d, appImage), 'not what was signed');
+      const bad = spawnSync(process.execPath, [script, d, 'v1.2.3', conf], { encoding: 'utf8' });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain(`::error::${appImage}.sig does not verify against the bytes of ${appImage}`);
+    } finally {
+      rmSync(confDir, { recursive: true, force: true });
+    }
   });
 });
