@@ -189,6 +189,25 @@ describe('Preview', () => {
     expect(await screen.findByText(/no dialog/)).toBeInTheDocument();
   });
 
+  type Settle = (resolve: (saved: boolean) => void, reject: (e: unknown) => void) => void;
+  it.each<[string, Settle]>([
+    ['saved', (resolve) => resolve(true)],
+    ['cancelled', (resolve) => resolve(false)],
+    ['failed', (_, reject) => reject({ code: 'io', params: { detail: 'disk full' } })],
+  ])('turns Save preview off while a save is pending, and back on once %s', async (_, settle) => {
+    let resolve: (saved: boolean) => void = () => {};
+    let reject: (e: unknown) => void = () => {};
+    vi.mocked(api.savePreview).mockReturnValue(new Promise<boolean>((res, rej) => { resolve = res; reject = rej; }));
+    render(<I18nProvider lang="en"><Preview summary={base} navigate={vi.fn()} /></I18nProvider>);
+    const save = screen.getByRole('button', { name: 'Save preview' });
+    await userEvent.click(save);
+    expect(save).toBeDisabled();
+    await userEvent.click(save);
+    expect(api.savePreview).toHaveBeenCalledTimes(1);
+    settle(resolve, reject);
+    await vi.waitFor(() => expect(save).toBeEnabled());
+  });
+
   it('ticking a find result toggles that path, updates the totals and refreshes the tree', async () => {
     const node = {
       name: 'IMG_2400.jpg', path: 'shots/IMG_2400.jpg', isFolder: false, tick: 'on' as const, bytesToCopy: 7,

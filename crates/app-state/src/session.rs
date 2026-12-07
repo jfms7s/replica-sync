@@ -135,6 +135,14 @@ pub struct RunView {
     pub warnings: Vec<AppError>,
 }
 
+/// The open preview as a file: the name the save dialog suggests and the
+/// text to write, taken from one read of the session.
+#[derive(Debug)]
+pub struct PreviewFile {
+    pub name: String,
+    pub text: String,
+}
+
 struct Current {
     pair_id: String,
     /// Index of the backup disk this preview is for.
@@ -704,23 +712,20 @@ impl Session {
         self.summary()
     }
 
-    /// Writes the open preview to `file`. The app passes only a path the user
-    /// picked in the save dialog Rust shows, never one from the webview.
-    pub fn save_preview(&self, file: &Path) -> Result<(), AppError> {
+    /// The open preview as "Save preview" writes it: the file name the save
+    /// dialog suggests and the text, read together so the file is always
+    /// named after the pair whose plan it holds, even if the preview changes
+    /// while the dialog is open.
+    pub fn preview_file(&self) -> Result<PreviewFile, AppError> {
         let c = self.current()?;
-        std::fs::write(file, runlog::render_plan(&c.prepared.plan, &c.selection))?;
-        Ok(())
+        Ok(PreviewFile {
+            name: preview_file_name(&self.pair(&c.pair_id)?.name),
+            text: runlog::render_plan(&c.prepared.plan, &c.selection),
+        })
     }
 
-    /// The file name the save dialog suggests for the open preview:
-    /// `<pair name>-preview.txt`, made a bare file name.
-    pub fn preview_file_name(&self) -> Result<String, AppError> {
-        let c = self.current()?;
-        Ok(preview_file_name(&self.pair(&c.pair_id)?.name))
-    }
-
-    /// The open preview as [`save_preview`](Self::save_preview) writes it;
-    /// `None` when no preview is open.
+    /// The open preview as "Save preview" writes it; `None` when no preview
+    /// is open.
     pub fn preview_plan_text(&self) -> Option<String> {
         self.current
             .as_ref()
@@ -1012,22 +1017,36 @@ fn check_backup_age(stale: u32, old: u32) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The longest name part, in bytes, of the suggested preview file name;
+/// well under every file system's limit of 255 once `-preview.txt` is added.
+const PREVIEW_STEM_MAX_BYTES: usize = 100;
+
 /// `<pair name>-preview.txt` as a bare file name: no path separators, no
-/// characters Windows refuses, no `..`, and no dots or spaces at the ends of
-/// the name part, so the dialog's suggestion can never point elsewhere.
+/// characters Windows refuses, no control or invisible/bidi format
+/// characters, no `..`, no dots or spaces at the ends of the name part, and
+/// a name part of at most [`PREVIEW_STEM_MAX_BYTES`], so the dialog's
+/// suggestion can never point elsewhere or hide what it is.
 fn preview_file_name(pair_name: &str) -> String {
     let mut stem: String = pair_name
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if c.is_control() => '_',
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}' => '_',
             c => c,
         })
         .collect();
     while stem.contains("..") {
         stem = stem.replace("..", ".");
     }
-    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let mut end = stem.len().min(PREVIEW_STEM_MAX_BYTES);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem[..end].trim_matches(|c: char| c == '.' || c.is_whitespace());
     if stem.is_empty() {
         "preview.txt".to_owned()
     } else {
@@ -1550,18 +1569,15 @@ mod tests {
     }
 
     #[test]
-    fn save_preview_writes_the_open_preview_and_suggests_a_name() {
+    fn the_preview_file_is_named_after_the_pair_whose_plan_it_holds() {
         let mut w = world();
-        assert!(w.s.preview_file_name().is_err());
+        assert!(w.s.preview_file().is_err());
         write(&w.src(), "a.txt", b"a");
         w.scan();
-        assert_eq!(w.s.preview_file_name().unwrap(), "Photos-preview.txt");
-        let file = w.t.path().join("saved.txt");
-        w.s.save_preview(&file).unwrap();
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            w.s.preview_plan_text().unwrap()
-        );
+        let file = w.s.preview_file().unwrap();
+        assert_eq!(file.name, "Photos-preview.txt");
+        assert_eq!(file.text, w.s.preview_plan_text().unwrap());
+        assert!(file.text.contains("a.txt"), "{}", file.text);
     }
 
     #[test]
@@ -1576,6 +1592,14 @@ mod tests {
             ("tab\there", "tab_here-preview.txt"),
             (" .hidden. ", "hidden-preview.txt"),
             ("", "preview.txt"),
+            // Invisible and bidi format characters (U+202E can make a name
+            // read backwards) become `_` like control characters.
+            ("a\u{202E}b", "a_b-preview.txt"),
+            (
+                "z\u{200B}w\u{200F}l\u{202A}r\u{2060}j\u{2069}b\u{FEFF}",
+                "z_w_l_r_j_b_-preview.txt",
+            ),
+            ("\u{FEFF}", "_-preview.txt"),
         ] {
             let name = preview_file_name(pair);
             assert_eq!(name, want, "pair name {pair:?}");
@@ -1586,6 +1610,22 @@ mod tests {
                 "{name:?} is not a bare file name"
             );
         }
+    }
+
+    #[test]
+    fn the_suggested_preview_name_is_capped_on_a_char_boundary() {
+        let stem_of = |name: String| name.strip_suffix("-preview.txt").unwrap().to_owned();
+        let ascii = stem_of(preview_file_name(&"x".repeat(300)));
+        assert_eq!(ascii, "x".repeat(PREVIEW_STEM_MAX_BYTES));
+        // 'é' is 2 bytes and '€' 3: the cut falls inside one, and backs off.
+        let wide = stem_of(preview_file_name(&format!("é{}", "€".repeat(100))));
+        assert_eq!(wide, format!("é{}", "€".repeat(32)));
+        assert_eq!(wide.len(), 98);
+        // A cut that leaves a dot or space at the end trims it like before.
+        let dotted = stem_of(preview_file_name(&format!("{}. tail", "y".repeat(99))));
+        assert_eq!(dotted, "y".repeat(99));
+        let short = "a".repeat(PREVIEW_STEM_MAX_BYTES);
+        assert_eq!(stem_of(preview_file_name(&short)), short);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use app_state::error::AppError;
 use app_state::help;
 use app_state::paths::AppPaths;
 use app_state::progress::{JobDone, ScanProgressView, Throttle, should_emit};
-use app_state::session::{ApplyJob, PairInput, PairView, PreviewSummary, Session};
+use app_state::session::{ApplyJob, PairInput, PairView, PreviewFile, PreviewSummary, Session};
 use app_state::settings::{self, Settings};
 use app_state::tree::{ChildrenPage, FindPage, SortOrder};
 use replica_sync_core::execute::{Progress, RunReport};
@@ -278,21 +278,25 @@ pub fn confirm_wrong_folder(state: State<'_, AppState>) -> Res<PreviewSummary> {
 /// webview cannot choose where it writes. `false` when the user cancels.
 #[tauri::command]
 pub async fn save_preview(app: AppHandle, window: Window) -> Res<bool> {
-    let name = blocking(&app, |st| with_session(st, |s| s.preview_file_name())).await?;
+    // Name and text come from one read of the session, so a preview that
+    // changes while the dialog is open can't mix them up.
+    let PreviewFile { name, text } =
+        blocking(&app, |st| with_session(st, |s| s.preview_file())).await?;
     let dialog = app.dialog().file().set_parent(&window).set_file_name(name);
     // The dialog waits for the user: wait on a blocking thread, never on the
     // main thread (that would deadlock the event loop) or an async worker.
-    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
-        .await
-        .map_err(|e| AppError::new("io").with("detail", e))?;
-    let Some(picked) = picked else {
-        return Ok(false);
-    };
-    let file = picked
-        .into_path()
-        .map_err(|e| AppError::new("io").with("detail", e))?;
-    blocking(&app, move |st| with_session(st, |s| s.save_preview(&file))).await?;
-    Ok(true)
+    tauri::async_runtime::spawn_blocking(move || -> Res<bool> {
+        let Some(picked) = dialog.blocking_save_file() else {
+            return Ok(false);
+        };
+        let file = picked
+            .into_path()
+            .map_err(|e| AppError::new("io").with("detail", e))?;
+        std::fs::write(file, text)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| AppError::new("io").with("detail", e))?
 }
 
 fn spawn_apply(app: AppHandle, job: ApplyJob) {

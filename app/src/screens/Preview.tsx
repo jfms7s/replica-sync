@@ -18,6 +18,7 @@ export default function Preview({ summary: initial, navigate }: { summary: Previ
   const [expandRequest, setExpandRequest] = useState<string[] | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [message, setMessage] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const changed = useRef(false);
   const update = (next: PreviewSummary) => {
     changed.current = true;
@@ -41,11 +42,15 @@ export default function Preview({ summary: initial, navigate }: { summary: Previ
   const canApply = !guardOpen && s.shortfall === null && s.selectedCount > 0;
   const run = (f: () => Promise<PreviewSummary>) => f().then((next) => { update(next); setRefreshToken((n) => n + 1); }).catch((e) => setMessage(errorText(tx, lang, e)));
 
+  // One save at a time: the button stays off while Rust's dialog is open.
   const savePreview = async () => {
+    setSaving(true);
     try {
       if (await api.savePreview()) setMessage(t('preview.saved'));
     } catch (e) {
       setMessage(errorText(tx, lang, e));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -114,7 +119,7 @@ export default function Preview({ summary: initial, navigate }: { summary: Previ
         </span>
         <div className="row">
           <button onClick={() => navigate({ name: 'pairs' })}>{t('common.back')}</button>
-          {!s.isEmpty && <button onClick={() => void savePreview()}>{t('preview.savePreview')}</button>}
+          {!s.isEmpty && <button disabled={saving} onClick={() => void savePreview()}>{t('preview.savePreview')}</button>}
           {!s.isEmpty && <button onClick={() => void run(() => api.selectAll(true))}>{t('preview.approveAll')}</button>}
           {!s.isEmpty && (
             <button className="primary" disabled={!canApply}
