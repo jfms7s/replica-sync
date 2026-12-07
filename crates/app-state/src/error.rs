@@ -46,6 +46,7 @@ pub const ERROR_CODES: &[&str] = &[
     "pair.tooManyReplicas",
     "pair.lastReplica",
     "pair.replicaNotFound",
+    "pair.overlapsAnother",
     "pair.badRule",
     "pair.notFound",
     "pair.foldersRequired",
@@ -102,6 +103,9 @@ impl From<PairError> for AppError {
             PairError::TooManyReplicas => AppError::new("pair.tooManyReplicas"),
             PairError::LastReplica => AppError::new("pair.lastReplica"),
             PairError::NoSuchReplica(i) => AppError::new("pair.replicaNotFound").with("index", i),
+            PairError::OverlapsAnother(name) => {
+                AppError::new("pair.overlapsAnother").with("name", name)
+            }
             PairError::Rule(r) => r.into(),
             PairError::Io(e) => e.into(),
         }
@@ -182,6 +186,7 @@ mod tests {
             PairError::TooManyReplicas.into(),
             PairError::LastReplica.into(),
             PairError::NoSuchReplica(2).into(),
+            PairError::OverlapsAnother("Docs".into()).into(),
             ResolveError::NoSuchReplica(2).into(),
             PairError::Rule(RuleError {
                 pattern: "[".into(),

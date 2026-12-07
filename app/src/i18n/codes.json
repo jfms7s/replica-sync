@@ -6,6 +6,7 @@
     "pair.tooManyReplicas",
     "pair.lastReplica",
     "pair.replicaNotFound",
+    "pair.overlapsAnother",
     "pair.badRule",
     "pair.notFound",
     "pair.foldersRequired",
