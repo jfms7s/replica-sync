@@ -6,9 +6,8 @@ import type { PreviewSummary } from '../api';
 
 vi.mock('../api', () => ({
   api: { previewSummary: vi.fn(), treeChildren: vi.fn().mockResolvedValue({ nodes: [], total: 0 }), treeFind: vi.fn(), deleteFolders: vi.fn(), toggle: vi.fn(), selectAll: vi.fn(), confirmWrongFolder: vi.fn(), savePreview: vi.fn() },
-  pickSaveFile: vi.fn(),
 }));
-import { api, pickSaveFile } from '../api';
+import { api } from '../api';
 import Preview from './Preview';
 
 const totals = { creates: 2, updates: 0, moves: 0, deletes: 3, folders: 0, skipped: 1, bytes_to_copy: 2048 };
@@ -167,11 +166,46 @@ describe('Preview', () => {
     expect(asked).toEqual(many.slice(0, 50));
   });
 
-  it('shows a save-dialog failure', async () => {
-    vi.mocked(pickSaveFile).mockRejectedValue({ code: 'io', params: { detail: 'no dialog' } });
+  it('saves the preview through Rust, which picks the file', async () => {
+    vi.mocked(api.savePreview).mockResolvedValue(true);
+    render(<I18nProvider lang="en"><Preview summary={base} navigate={vi.fn()} /></I18nProvider>);
+    await userEvent.click(screen.getByRole('button', { name: 'Save preview' }));
+    expect(await screen.findByText('Preview saved')).toBeInTheDocument();
+    expect(api.savePreview).toHaveBeenCalledWith();
+  });
+
+  it('says nothing when the save dialog is cancelled', async () => {
+    vi.mocked(api.savePreview).mockResolvedValue(false);
+    render(<I18nProvider lang="en"><Preview summary={base} navigate={vi.fn()} /></I18nProvider>);
+    await userEvent.click(screen.getByRole('button', { name: 'Save preview' }));
+    await vi.waitFor(() => expect(api.savePreview).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('Preview saved')).not.toBeInTheDocument();
+  });
+
+  it('shows a save failure', async () => {
+    vi.mocked(api.savePreview).mockRejectedValue({ code: 'io', params: { detail: 'no dialog' } });
     render(<I18nProvider lang="en"><Preview summary={base} navigate={vi.fn()} /></I18nProvider>);
     await userEvent.click(screen.getByRole('button', { name: 'Save preview' }));
     expect(await screen.findByText(/no dialog/)).toBeInTheDocument();
+  });
+
+  type Settle = (resolve: (saved: boolean) => void, reject: (e: unknown) => void) => void;
+  it.each<[string, Settle]>([
+    ['saved', (resolve) => resolve(true)],
+    ['cancelled', (resolve) => resolve(false)],
+    ['failed', (_, reject) => reject({ code: 'io', params: { detail: 'disk full' } })],
+  ])('turns Save preview off while a save is pending, and back on once %s', async (_, settle) => {
+    let resolve: (saved: boolean) => void = () => {};
+    let reject: (e: unknown) => void = () => {};
+    vi.mocked(api.savePreview).mockReturnValue(new Promise<boolean>((res, rej) => { resolve = res; reject = rej; }));
+    render(<I18nProvider lang="en"><Preview summary={base} navigate={vi.fn()} /></I18nProvider>);
+    const save = screen.getByRole('button', { name: 'Save preview' });
+    await userEvent.click(save);
+    expect(save).toBeDisabled();
+    await userEvent.click(save);
+    expect(api.savePreview).toHaveBeenCalledTimes(1);
+    settle(resolve, reject);
+    await vi.waitFor(() => expect(save).toBeEnabled());
   });
 
   it('ticking a find result toggles that path, updates the totals and refreshes the tree', async () => {
