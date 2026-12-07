@@ -72,12 +72,37 @@ describe('verify-release', () => {
     const d = release();
     const latest = JSON.parse(readFileSync(join(d, 'latest.json'), 'utf8'));
     latest.platforms['windows-x86_64'].signature = readFileSync(join(fixtures, 'wrong-key.sig'), 'utf8');
-    latest.platforms['linux-x86_64'].url = 'https://github.com/example/replica-sync/releases/download/v1.2.3/gone.AppImage';
+    latest.platforms['linux-x86_64'].url = 'https://github.com/example/replica-sync/releases/download/v1.2.3/gone_amd64.AppImage';
     writeFileSync(join(d, 'latest.json'), JSON.stringify(latest));
     expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([
       'latest.json windows-x86_64 is signed by key 8457304E0F110A0E, not the configured 7441F72D0D7D9714',
       `latest.json windows-x86_64 has a signature that is not the one in ${exeSig}`,
-      'latest.json linux-x86_64 url "https://github.com/example/replica-sync/releases/download/v1.2.3/gone.AppImage" names no asset in the release',
+      'latest.json linux-x86_64 url "https://github.com/example/replica-sync/releases/download/v1.2.3/gone_amd64.AppImage" names no asset in the release',
+    ]);
+  });
+
+  it('fails a latest.json signature with whitespace around it, which the updater does not accept', () => {
+    const d = release();
+    const latest = JSON.parse(readFileSync(join(d, 'latest.json'), 'utf8'));
+    latest.platforms['windows-x86_64'].signature += '\n';
+    latest.platforms['linux-x86_64'].signature = ` ${latest.platforms['linux-x86_64'].signature}`;
+    writeFileSync(join(d, 'latest.json'), JSON.stringify(latest));
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([
+      'latest.json windows-x86_64 has whitespace around its signature, which the updater does not accept',
+      'latest.json linux-x86_64 has whitespace around its signature, which the updater does not accept',
+    ]);
+  });
+
+  it('fails a latest.json signature in base64 without its padding', () => {
+    const d = release();
+    const latest = JSON.parse(readFileSync(join(d, 'latest.json'), 'utf8'));
+    const padded = latest.platforms['windows-x86_64'].signature;
+    expect(padded).toMatch(/=$/);
+    latest.platforms['windows-x86_64'].signature = padded.replace(/=+$/, '');
+    writeFileSync(join(d, 'latest.json'), JSON.stringify(latest));
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([
+      'latest.json windows-x86_64 is not a readable signature (the text is not base64)',
+      `latest.json windows-x86_64 has a signature that is not the one in ${exeSig}`,
     ]);
   });
 
@@ -265,7 +290,45 @@ describe('verify-release, signatures against the bytes', () => {
     expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([
       `latest.json linux-x86_64 does not verify against the bytes of ${exe} with key ${key.hex}`,
       `latest.json linux-x86_64 has a signature that is not the one in ${exe}.sig`,
+      `latest.json linux-x86_64 url "${url(exe)}" is not the linux-x86_64 installer (*_amd64.AppImage)`,
     ]);
+  });
+
+  it("fails an entry that points at another platform's installer, even with that installer's signature", () => {
+    const d = signed();
+    const appImageSig = sigOf(d, appImage);
+    editLatest(d, (p) => {
+      for (const w of ['windows-x86_64', 'windows-x86_64-nsis']) p[w] = { signature: appImageSig, url: url(appImage) };
+      p['darwin-aarch64'] = { signature: appImageSig, url: url(appImage) };
+    });
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([
+      `latest.json windows-x86_64 url "${url(appImage)}" is not the windows-x86_64 installer (*_x64-setup.exe)`,
+      `latest.json windows-x86_64-nsis url "${url(appImage)}" is not the windows-x86_64 installer (*_x64-setup.exe)`,
+      'latest.json has a darwin-aarch64 entry, which is not a platform this app ships',
+    ]);
+  });
+
+  it('hashes every chunk of a file that spans several', () => {
+    const d = signed();
+    const chunkSize = 256; // each installer is 3000 bytes: 12 chunks, the last one short
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey, chunkSize })).toEqual([]);
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey, chunkSize })).toEqual([]);
+    const bytes = readFileSync(join(d, exe));
+    bytes[chunkSize * 5 + 7] ^= 1;
+    writeFileSync(join(d, exe), bytes);
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey, chunkSize }))
+      .toEqual([`${exe}.sig does not verify against the bytes of ${exe} with key ${key.hex}`]);
+    bytes[chunkSize * 5 + 7] ^= 1;
+    bytes[bytes.length - 1] ^= 1;
+    writeFileSync(join(d, exe), bytes);
+    expect(verifyBundles({ dir: d, pubkey: key.pubkey, chunkSize }))
+      .toEqual([`${exe}.sig does not verify against the bytes of ${exe} with key ${key.hex}`]);
+  });
+
+  it('accepts a .sig file that ends in a newline', () => {
+    const d = signed();
+    writeFileSync(join(d, `${exe}.sig`), `${sigOf(d, exe)}\n`);
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey: key.pubkey })).toEqual([]);
   });
 
   it('reports unreadable signatures by name instead of throwing', () => {

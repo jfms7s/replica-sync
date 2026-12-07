@@ -2,9 +2,10 @@
 // read-modify-write latest.json on the draft, which is not atomic, so one platform can be lost;
 // and a release whose signatures do not verify would never install. Fails unless:
 // - latest.json has `version` equal to the tag without its `v`, and both platforms below; every
-//   entry in it has a url naming an asset in the draft and a signature of that asset's bytes by the
-//   configured key (`plugins.updater.pubkey` in tauri.conf.json), the same signature as the
-//   asset's .sig file when there is one;
+//   entry in it has a url naming an asset in the draft that is its platform's installer (below),
+//   and a signature of that asset's bytes by the configured key (`plugins.updater.pubkey` in
+//   tauri.conf.json), in strict base64 with no whitespace around it as the updater reads it, the
+//   same signature as the asset's .sig file when there is one;
 // - every .sig file is a signature of the file it sits beside by the configured key.
 //
 // With --dry-run it checks the bundles of a dry run of release.yml instead, which makes no release
@@ -35,10 +36,11 @@ const INSTALLERS = [
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
 const TRUSTED = 'trusted comment: ';
 
+// Strict, as the updater decodes it: no whitespace, padded to a multiple of 4, canonical.
 const fromBase64 = (text, what) => {
-  const t = text.trim();
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(t)) throw new Error(`${what} is not base64`);
-  return Buffer.from(t, 'base64');
+  const bytes = /^[A-Za-z0-9+/]+={0,2}$/.test(text) ? Buffer.from(text, 'base64') : null;
+  if (bytes?.toString('base64') !== text) throw new Error(`${what} is not base64`);
+  return bytes;
 };
 
 // Tauri keeps minisign files base64-encoded whole: this is the text file, line by line.
@@ -92,10 +94,12 @@ const parseSignature = (b64) => {
   };
 };
 
-/** The BLAKE2b-512 digest of the file at `path`, read a chunk at a time. */
-const blake2bFile = (path) => {
+const CHUNK_SIZE = 1 << 20;
+
+/** The BLAKE2b-512 digest of the file at `path`, read `chunkSize` bytes at a time. */
+const blake2bFile = (path, chunkSize) => {
   const hash = createHash('blake2b512');
-  const chunk = Buffer.alloc(1 << 20);
+  const chunk = Buffer.alloc(chunkSize);
   const fd = openSync(path, 'r');
   try {
     for (let n; (n = readSync(fd, chunk, 0, chunk.length, null)) > 0;) hash.update(chunk.subarray(0, n));
@@ -107,9 +111,10 @@ const blake2bFile = (path) => {
 
 /**
  * A check that adds to `problems` unless `sig` is a signature of the file `name` in `dir` by the
- * key `pub`. `what` names the signature in the message.
+ * key `pub`. `what` names the signature in the message. `chunkSize` is how much of a file is
+ * hashed at a time (a parameter only so a test can make a small file span several chunks).
  */
-const signatureCheck = (pub, dir, problems) => (what, sig, name) => {
+const signatureCheck = (pub, dir, problems, chunkSize = CHUNK_SIZE) => (what, sig, name) => {
   let s;
   try {
     s = parseSignature(sig);
@@ -124,7 +129,7 @@ const signatureCheck = (pub, dir, problems) => (what, sig, name) => {
   let signed;
   try {
     const path = join(dir, name);
-    signed = verify(null, s.algorithm === 'ED' ? blake2bFile(path) : readFileSync(path), pub.key, s.signature);
+    signed = verify(null, s.algorithm === 'ED' ? blake2bFile(path, chunkSize) : readFileSync(path), pub.key, s.signature);
   } catch (e) {
     problems.push(`${what} could not be checked against ${name} (${e.message})`);
     return;
@@ -136,11 +141,17 @@ const signatureCheck = (pub, dir, problems) => (what, sig, name) => {
   }
 };
 
+/**
+ * The signature in the .sig file `f` in `dir`. A file may end in a newline, which is not part of
+ * the signature; latest.json carries the signature itself, which the updater reads strictly.
+ */
+const readSigFile = (dir, f) => readFileSync(join(dir, f), 'utf8').trim();
+
 /** Checks every .sig file in `dir` (by name) against the file it sits beside. */
 const checkSigFiles = (dir, files, check, problems) => {
   for (const f of [...files].filter((f) => f.endsWith('.sig')).sort()) {
     const signed = f.slice(0, -'.sig'.length);
-    if (files.has(signed)) check(f, readFileSync(join(dir, f), 'utf8'), signed);
+    if (files.has(signed)) check(f, readSigFile(dir, f), signed);
     else problems.push(`${f} has no ${signed} beside it`);
   }
 };
@@ -148,18 +159,21 @@ const checkSigFiles = (dir, files, check, problems) => {
 /** The configured key, or a problem list saying why it cannot be read. */
 const readKey = (pubkey) => {
   try {
-    return { pub: parsePublicKey(pubkey) };
+    return { pub: parsePublicKey(pubkey.trim()) };
   } catch (e) {
     return { problems: [`the configured public key is not readable (${e.message})`] };
   }
 };
 
+/** The INSTALLERS row an updater entry `p` (`<os>-<arch>[-<installer>]`) must point at, if any. */
+const installerFor = (p) => INSTALLERS.find(([platform]) => p.startsWith(`${platform.split('-')[0]}-`));
+
 /** Every problem found in a downloaded release (an empty list: good to publish). */
-export function verifyRelease({ dir, tag, pubkey }) {
+export function verifyRelease({ dir, tag, pubkey, chunkSize }) {
   const { pub, problems: keyProblems } = readKey(pubkey);
   if (!pub) return keyProblems;
   const problems = [];
-  const check = signatureCheck(pub, dir, problems);
+  const check = signatureCheck(pub, dir, problems, chunkSize);
   const files = new Set(readdirSync(dir));
 
   checkSigFiles(dir, files, check, problems);
@@ -180,16 +194,25 @@ export function verifyRelease({ dir, tag, pubkey }) {
       asset = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
     } catch { /* reported below */ }
     const found = asset !== '' && files.has(asset);
-    if (typeof entry.signature !== 'string' || entry.signature.trim() === '') {
+    const sig = entry.signature;
+    if (typeof sig !== 'string' || sig.trim() === '') {
       problems.push(`latest.json ${p} has no signature`);
+    } else if (sig !== sig.trim()) {
+      problems.push(`latest.json ${p} has whitespace around its signature, which the updater does not accept`);
     } else if (found) {
-      check(`latest.json ${p}`, entry.signature, asset);
+      check(`latest.json ${p}`, sig, asset);
       const sigFile = `${asset}.sig`;
-      if (files.has(sigFile) && readFileSync(join(dir, sigFile), 'utf8').trim() !== entry.signature.trim()) {
+      if (files.has(sigFile) && readSigFile(dir, sigFile) !== sig) {
         problems.push(`latest.json ${p} has a signature that is not the one in ${sigFile}`);
       }
     }
     if (!found) problems.push(`latest.json ${p} url "${entry.url}" names no asset in the release`);
+    const installer = installerFor(p);
+    if (!installer) {
+      problems.push(`latest.json has a ${p} entry, which is not a platform this app ships`);
+    } else if (asset !== '' && !installer[2].test(asset)) {
+      problems.push(`latest.json ${p} url "${entry.url}" is not the ${installer[0]} installer (${installer[1]})`);
+    }
   };
   // The updater reads `<os>-<arch>-<installer>` before `<os>-<arch>`, so every entry must hold.
   const platforms = latest.platforms ?? {};
@@ -204,13 +227,13 @@ export function verifyRelease({ dir, tag, pubkey }) {
 }
 
 /** Every problem found in the bundles of a dry run, which has no latest.json (an empty list: good). */
-export function verifyBundles({ dir, pubkey }) {
+export function verifyBundles({ dir, pubkey, chunkSize }) {
   const { pub, problems: keyProblems } = readKey(pubkey);
   if (!pub) return keyProblems;
   const problems = [];
   const files = new Set(readdirSync(dir));
 
-  checkSigFiles(dir, files, signatureCheck(pub, dir, problems), problems);
+  checkSigFiles(dir, files, signatureCheck(pub, dir, problems, chunkSize), problems);
 
   for (const [platform, glob, pattern] of INSTALLERS) {
     const found = [...files].filter((f) => pattern.test(f)).sort();

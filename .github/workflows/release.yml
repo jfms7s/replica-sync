@@ -165,7 +165,8 @@ jobs:
           mkdir "$RUNNER_TEMP/assets"
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets"
       # The two build jobs each rewrite latest.json in the draft, which can lose one platform.
-      # Fails unless it lists both, for this tag, and every signature is by the configured key.
+      # Fails unless it lists both, for this tag, each entry pointing at its platform's installer,
+      # and every signature verifies against the installer's bytes with the configured key.
       - name: Check latest.json and the signatures
         run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/assets" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
       - name: Attach SHA256SUMS.txt
@@ -267,7 +268,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Dry run only: both platforms' installers are there, each with a .sig by the configured key.
+  # Dry run only: both platforms' installers are there, each with a .sig that verifies against
+  # the installer's bytes with the configured key.
   dry-run-check:
     needs: dry-run
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
