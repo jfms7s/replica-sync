@@ -1,23 +1,23 @@
-// Checks a downloaded draft release before anyone publishes it. The two build jobs each
-// read-modify-write latest.json on the draft, which is not atomic, so one platform can be lost;
-// and a release whose signatures do not verify would never install. Fails unless:
+// Checks a release before anyone publishes it: the signed files and latest.json that the `sign`
+// job of release.yml made (and `dry-run-sign` in a dry run), and the draft as `checksums` uploaded
+// them. A latest.json the updater cannot use, or a signature it would reject, would leave every
+// install where it is. Fails unless:
 // - latest.json has `version` equal to the tag without its `v`, and both platforms below; every
-//   entry in it has a url naming an asset in the draft that is its platform's installer (below),
-//   and a signature of that asset's bytes by the configured key (`plugins.updater.pubkey` in
-//   tauri.conf.json), in strict base64 with no whitespace around it as the updater reads it, the
-//   same signature as the asset's .sig file when there is one;
-// - every .sig file is a signature of the file it sits beside by the configured key.
-//
-// With --dry-run it checks the bundles of a dry run of release.yml instead, which makes no release
-// and so no latest.json: each platform has exactly one installer, with its .sig beside it, and
-// every .sig file is a signature of its file by the configured key.
+//   entry in it has a url that is exactly the release's download url
+//   (`https://github.com/<owner/repo>/releases/download/<tag>/<asset>`, encoded as
+//   `releaseAssetUrl` below, which make-latest-json.mjs uses too) of an asset in the release that
+//   is its platform's installer (below), and a signature of that asset's bytes by the configured
+//   key (`plugins.updater.pubkey` in tauri.conf.json), in strict base64 with no whitespace around
+//   it as the updater reads it, the same signature as the asset's .sig file when there is one;
+// - every .sig file is a signature of the file it sits beside by the configured key;
+// - every signature's trusted comment has a `version:` field equal to that version, which the
+//   updater compares with the version latest.json announces.
 //
 // A signature verifies as the Tauri updater checks it (minisign): the Ed25519 signature over the
 // file (over its BLAKE2b-512 digest for the prehashed `ED` algorithm Tauri uses, over the bytes
 // for the legacy `Ed`), and the global signature over that signature and the trusted comment.
 //
-// Usage: node verify-release.mjs <assets-dir> <tag> [tauri.conf.json]
-//        node verify-release.mjs --dry-run <bundles-dir> [tauri.conf.json]
+// Usage: node verify-release.mjs <assets-dir> <tag> <owner/repo> [tauri.conf.json]
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { closeSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,6 +32,14 @@ export const INSTALLERS = [
   ['windows-x86_64', '*_x64-setup.exe', /_x64-setup\.exe$/],
   ['linux-x86_64', '*_amd64.AppImage', /_amd64\.AppImage$/],
 ];
+
+/**
+ * The url every install downloads the asset `name` of the release `tag` in the GitHub repo `repo`
+ * (`owner/name`) from. make-latest-json.mjs writes these urls into latest.json; verifyRelease
+ * accepts no other.
+ */
+export const releaseAssetUrl = (repo, tag, name) =>
+  `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 
 // The DER header of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows it.
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
@@ -111,11 +119,19 @@ const blake2bFile = (path, chunkSize) => {
 };
 
 /**
- * A check that adds to `problems` unless `sig` is a signature of the file `name` in `dir` by the
- * key `pub`. `what` names the signature in the message. `chunkSize` is how much of a file is
- * hashed at a time (a parameter only so a test can make a small file span several chunks).
+ * The `version:` field of a trusted comment, which the Tauri CLI writes as tab-separated
+ * `key:value` fields (`timestamp:…\tfile:…\tversion:1.2.3`); read as the updater reads it.
  */
-const signatureCheck = (pub, dir, problems, chunkSize = CHUNK_SIZE) => (what, sig, name) => {
+const signedVersion = (comment) =>
+  comment.split('\t').find((field) => field.startsWith('version:'))?.slice('version:'.length);
+
+/**
+ * A check that adds to `problems` unless `sig` is a signature of the file `name` in `dir` by the
+ * key `pub`, made for `version`. `what` names the signature in the message. `chunkSize` is how
+ * much of a file is hashed at a time (a parameter only so a test can make a small file span
+ * several chunks).
+ */
+const signatureCheck = ({ pub, dir, version, problems, chunkSize = CHUNK_SIZE }) => (what, sig, name) => {
   let s;
   try {
     s = parseSignature(sig);
@@ -139,6 +155,11 @@ const signatureCheck = (pub, dir, problems, chunkSize = CHUNK_SIZE) => (what, si
     problems.push(`${what} does not verify against the bytes of ${name} with key ${hexId(pub.id)}`);
   } else if (!verify(null, Buffer.concat([s.signature, s.trustedComment]), pub.key, s.globalSignature)) {
     problems.push(`${what} has a trusted comment that key ${hexId(pub.id)} did not sign`);
+  } else {
+    // Only now, with the global signature checked, does the trusted comment mean anything.
+    const signed = signedVersion(s.trustedComment.toString('utf8'));
+    if (signed === undefined) problems.push(`${what} has no version in its trusted comment`);
+    else if (signed !== version) problems.push(`${what} is signed for version "${signed}", not ${version}`);
   }
 };
 
@@ -169,12 +190,16 @@ const readKey = (pubkey) => {
 /** The INSTALLERS row an updater entry `p` (`<os>-<arch>[-<installer>]`) must point at, if any. */
 const installerFor = (p) => INSTALLERS.find(([platform]) => p.startsWith(`${platform.split('-')[0]}-`));
 
-/** Every problem found in a downloaded release (an empty list: good to publish). */
-export function verifyRelease({ dir, tag, pubkey, chunkSize }) {
+/**
+ * Every problem found in the release `tag` of the GitHub repo `repo` (`owner/name`) whose assets
+ * are in `dir` (an empty list: good to publish).
+ */
+export function verifyRelease({ dir, tag, repo, pubkey, chunkSize }) {
   const { pub, problems: keyProblems } = readKey(pubkey);
   if (!pub) return keyProblems;
   const problems = [];
-  const check = signatureCheck(pub, dir, problems, chunkSize);
+  const version = tag.replace(/^v/, '');
+  const check = signatureCheck({ pub, dir, version, problems, chunkSize });
   const files = new Set(readdirSync(dir));
 
   checkSigFiles(dir, files, check, problems);
@@ -186,7 +211,6 @@ export function verifyRelease({ dir, tag, pubkey, chunkSize }) {
   } catch (e) {
     return [...problems, `latest.json is not valid JSON (${e.message})`];
   }
-  const version = tag.replace(/^v/, '');
   if (latest.version !== version) problems.push(`latest.json says version "${latest.version}" but the tag is ${tag}`);
 
   const checkEntry = (p, entry) => {
@@ -208,6 +232,9 @@ export function verifyRelease({ dir, tag, pubkey, chunkSize }) {
       }
     }
     if (!found) problems.push(`latest.json ${p} url "${entry.url}" names no asset in the release`);
+    if (asset !== '' && entry.url !== releaseAssetUrl(repo, tag, asset)) {
+      problems.push(`latest.json ${p} url "${entry.url}" is not ${releaseAssetUrl(repo, tag, asset)}`);
+    }
     const installer = installerFor(p);
     if (!installer) {
       problems.push(`latest.json has a ${p} entry, which is not a platform this app ships`);
@@ -227,58 +254,18 @@ export function verifyRelease({ dir, tag, pubkey, chunkSize }) {
   return problems;
 }
 
-/** Every problem found in the bundles of a dry run, which has no latest.json (an empty list: good). */
-export function verifyBundles({ dir, pubkey, chunkSize }) {
-  const { pub, problems: keyProblems } = readKey(pubkey);
-  if (!pub) return keyProblems;
-  const problems = [];
-  const files = new Set(readdirSync(dir));
-
-  checkSigFiles(dir, files, signatureCheck(pub, dir, problems, chunkSize), problems);
-
-  for (const [platform, glob, pattern] of INSTALLERS) {
-    const found = [...files].filter((f) => pattern.test(f)).sort();
-    if (found.length === 0) {
-      problems.push(`no ${platform} installer (${glob})`);
-    } else if (found.length > 1) {
-      problems.push(`${found.length} ${platform} installers (${found.join(', ')}), expected one`);
-    } else if (!files.has(`${found[0]}.sig`)) {
-      problems.push(`${found[0]} has no ${found[0]}.sig`);
-    }
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [dir, tag, repo, conf = fileURLToPath(new URL('../src-tauri/tauri.conf.json', import.meta.url))] =
+    process.argv.slice(2);
+  if (!dir || !tag || !repo) {
+    console.error('usage: node verify-release.mjs <assets-dir> <tag> <owner/repo> [tauri.conf.json]');
+    process.exit(2);
   }
-  return problems;
-}
-
-const defaultConf = () => fileURLToPath(new URL('../src-tauri/tauri.conf.json', import.meta.url));
-const configuredKey = (conf) => JSON.parse(readFileSync(conf, 'utf8')).plugins.updater.pubkey;
-
-const isMain = process.argv[1] === fileURLToPath(import.meta.url);
-
-/** Prints `problems` as workflow errors and exits 1, or prints `ok`. */
-const report = (problems, ok) => {
+  const pubkey = JSON.parse(readFileSync(conf, 'utf8')).plugins.updater.pubkey;
+  const problems = verifyRelease({ dir, tag, repo, pubkey });
   if (problems.length > 0) {
     for (const p of problems) console.error(`::error::${p}`);
     process.exit(1);
   }
-  console.log(ok());
-};
-
-if (isMain && process.argv[2] === '--dry-run') {
-  const [dir, conf = defaultConf()] = process.argv.slice(3);
-  if (!dir) {
-    console.error('usage: node verify-release.mjs --dry-run <bundles-dir> [tauri.conf.json]');
-    process.exit(2);
-  }
-  const pubkey = configuredKey(conf);
-  report(verifyBundles({ dir, pubkey }), () =>
-    `dry run ok: an installer for ${PLATFORMS.join(' and ')}, every signature verified with key ${keyId(pubkey)}`);
-} else if (isMain) {
-  const [dir, tag, conf = defaultConf()] = process.argv.slice(2);
-  if (!dir || !tag) {
-    console.error('usage: node verify-release.mjs <assets-dir> <tag> [tauri.conf.json]');
-    process.exit(2);
-  }
-  const pubkey = configuredKey(conf);
-  report(verifyRelease({ dir, tag, pubkey }), () =>
-    `release ok: latest.json lists ${PLATFORMS.join(' and ')} for ${tag}, every signature verified with key ${keyId(pubkey)}`);
+  console.log(`release ok: latest.json lists ${PLATFORMS.join(' and ')} for ${tag} of ${repo}, every signature verified with key ${keyId(pubkey)}`);
 }

@@ -49,7 +49,7 @@ describe('make-latest-json', () => {
   it('writes a manifest the release check accepts', () => {
     const d = signed();
     writeFileSync(join(d, 'latest.json'), JSON.stringify(makeLatestJson({ dir: d, tag: 'v1.2.3', repo })));
-    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([]);
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', repo, pubkey })).toEqual([]);
   });
 
   it('carries the signature without the newline a .sig file may end in', () => {
@@ -97,7 +97,7 @@ describe('make-latest-json', () => {
     const latest = JSON.parse(readFileSync(join(d, 'latest.json'), 'utf8'));
     expect(latest.notes).toBe('Notes.');
     expect(Object.keys(latest.platforms)).toEqual(['windows-x86_64', 'linux-x86_64']);
-    expect(verifyRelease({ dir: d, tag: 'v1.2.3', pubkey })).toEqual([]);
+    expect(verifyRelease({ dir: d, tag: 'v1.2.3', repo, pubkey })).toEqual([]);
 
     rmSync(join(d, 'latest.json'));
     rmSync(join(d, `${exe}.sig`));

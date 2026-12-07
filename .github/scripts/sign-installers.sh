@@ -6,7 +6,7 @@
 #
 # Signs the one Windows setup .exe (`*_x64-setup.exe`) and the one AppImage (`*_amd64.AppImage`)
 # in <dir>, writing `<file>.sig` beside each, with the version bound into the signature as
-# `tauri build` does. Fails unless there is exactly one of each.
+# `tauri build` does. Fails unless there is exactly one of each and nothing else.
 #
 # The key comes from TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, which
 # `tauri signer sign` reads itself; this script never reads, prints or passes them on.
@@ -41,9 +41,18 @@ for pattern in '*_x64-setup.exe' '*_amd64.AppImage'; do
   fi
   installers+=("${found[0]}")
 done
+# The build jobs hand over exactly the installer each, so anything else in <dir> (a hidden file
+# or a folder too) means the handoff is not what it should be: fail rather than pass it on.
+shopt -s dotglob
+everything=("$dir"/*)
+shopt -u dotglob
+if [ "${#everything[@]}" -ne "${#installers[@]}" ]; then
+  echo "::error::expected only the two installers in $dir, found:"
+  printf '  %s\n' "${everything[@]##*/}"
+  exit 1
+fi
 
 for f in "${installers[@]}"; do
-  rm -f -- "$f.sig"
   # No stdin, so a missing password fails instead of waiting for a prompt.
   "$tauri" signer sign --app-version "$version" "$f" < /dev/null
   if [ ! -s "$f.sig" ]; then

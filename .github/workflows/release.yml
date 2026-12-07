@@ -205,10 +205,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No npm cache: nothing another run wrote is restored where the key is.
+      # No npm cache: nothing another run wrote is restored where the key is. This setup-node
+      # turns npm caching on by itself when package.json has a `packageManager` or `devEngines`
+      # field, so `package-manager-cache: false` keeps it off.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+          package-manager-cache: false
       # The Tauri CLI (and the rest of the lockfile, checked against its integrity hashes),
       # with no install script of any package run.
       - name: Install the Tauri CLI
@@ -220,8 +223,9 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/release
       # The only step with the key. It runs the Tauri CLI directly (see the script), no npm
-      # script and no build. Installed copies check these signatures against
-      # `plugins.updater.pubkey` in tauri.conf.json.
+      # script and no build, and fails unless the unsigned artifacts hold the two installers and
+      # nothing else. Installed copies check these signatures against `plugins.updater.pubkey`
+      # in tauri.conf.json.
       - name: Sign the installers
         shell: bash
         env:
@@ -231,14 +235,21 @@ jobs:
       # latest.json, which the updater reads from releases/latest/download once the draft is published.
       - name: Write latest.json
         run: node app/scripts/make-latest-json.mjs "$RUNNER_TEMP/release" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" "$RELEASE_NOTES"
-      - name: Check latest.json and the signatures
+      # Only the files this job hands on, by name, in a clean folder: the two installers, their
+      # .sig files and latest.json. `checksums` adds the CLI from its own artifact.
+      - name: Collect the signed files
+        shell: bash
         run: |
-          ls -l "$RUNNER_TEMP/release"
-          node app/scripts/verify-release.mjs "$RUNNER_TEMP/release" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
+          mkdir "$RUNNER_TEMP/signed"
+          cd "$RUNNER_TEMP/release"
+          cp -- *_x64-setup.exe *_x64-setup.exe.sig *_amd64.AppImage *_amd64.AppImage.sig latest.json "$RUNNER_TEMP/signed/"
+          ls -l "$RUNNER_TEMP/signed"
+      - name: Check latest.json and the signatures
+        run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/signed" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" app/src-tauri/tauri.conf.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-signed
-          path: ${{ runner.temp }}/release/
+          path: ${{ runner.temp }}/signed/
           if-no-files-found: error
           retention-days: 1
           # A re-run of the job replaces what an earlier attempt uploaded.
@@ -281,10 +292,10 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets"
       # `sign` checked these files before the upload; this checks what the draft now holds.
       # Fails unless latest.json lists both platforms, for this tag, each entry pointing at its
-      # platform's installer, and every signature verifies against the installer's bytes with
-      # the configured key.
+      # platform's installer by this release's download url, and every signature verifies
+      # against the installer's bytes with the configured key and was made for this version.
       - name: Check latest.json and the signatures
-        run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/assets" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
+        run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/assets" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" app/src-tauri/tauri.conf.json
       - name: Attach SHA256SUMS.txt
         shell: bash
         env:
@@ -382,8 +393,9 @@ jobs:
 
   # Dry run only: the `sign` job with the real key, for the version in tauri.conf.json, with no
   # release. Fails unless latest.json lists both platforms for that version, each entry pointing
-  # at its platform's installer, and every signature verifies against the installer's bytes with
-  # the configured key. Keeps the installers, their .sig files and latest.json as the
+  # at its platform's installer by the download url a release of it would have, and every
+  # signature verifies against the installer's bytes with the configured key and was made for
+  # that version. Keeps the installers, their .sig files and latest.json as the
   # `release-dry-run` artifact for one day. Keep in step with `sign`.
   dry-run-sign:
     needs: dry-run
@@ -398,6 +410,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+          package-manager-cache: false
       - name: Install the Tauri CLI
         run: npm ci --ignore-scripts
         working-directory: app
@@ -419,14 +432,19 @@ jobs:
         run: bash .github/scripts/sign-installers.sh "$RUNNER_TEMP/release" "${TAG#v}"
       - name: Write latest.json
         run: node app/scripts/make-latest-json.mjs "$RUNNER_TEMP/release" "$TAG" "$GITHUB_REPOSITORY" "$RELEASE_NOTES"
-      - name: Check latest.json and the signatures
+      - name: Collect the signed files
+        shell: bash
         run: |
-          ls -l "$RUNNER_TEMP/release"
-          node app/scripts/verify-release.mjs "$RUNNER_TEMP/release" "$TAG" app/src-tauri/tauri.conf.json
+          mkdir "$RUNNER_TEMP/signed"
+          cd "$RUNNER_TEMP/release"
+          cp -- *_x64-setup.exe *_x64-setup.exe.sig *_amd64.AppImage *_amd64.AppImage.sig latest.json "$RUNNER_TEMP/signed/"
+          ls -l "$RUNNER_TEMP/signed"
+      - name: Check latest.json and the signatures
+        run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/signed" "$TAG" "$GITHUB_REPOSITORY" app/src-tauri/tauri.conf.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dry-run
-          path: ${{ runner.temp }}/release/
+          path: ${{ runner.temp }}/signed/
           if-no-files-found: error
           retention-days: 1
           # A re-run of the job replaces what an earlier attempt uploaded.

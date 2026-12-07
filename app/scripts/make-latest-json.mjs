@@ -7,13 +7,14 @@
 // and falls back to `<os>-<arch>`, so the two plain entries serve every install.
 //
 // Fails unless the directory holds exactly one installer per platform, each with a non-empty .sig.
-// verify-release.mjs then checks the result (versions, urls, signatures against the bytes).
+// verify-release.mjs then checks the result (versions, urls, signatures against the bytes); the
+// urls come from its `releaseAssetUrl`, so the two cannot disagree on their form.
 //
 // Usage: node make-latest-json.mjs <dir> <tag> <owner/repo> [notes]
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { INSTALLERS } from './verify-release.mjs';
+import { INSTALLERS, releaseAssetUrl } from './verify-release.mjs';
 
 /**
  * The latest.json for the installers in `dir`, released as `tag` in the GitHub repo `repo`.
@@ -42,7 +43,7 @@ export function makeLatestJson({ dir, tag, repo, notes = '', pubDate = new Date(
     }
     platforms[platform] = {
       signature,
-      url: `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(installer)}`,
+      url: releaseAssetUrl(repo, tag, installer),
     };
   }
   if (problems.length > 0) throw new Error(problems.join('; '));
