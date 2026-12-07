@@ -1,3 +1,5 @@
 # Generated and translation files keep LF on every OS (codes.json is compared byte-for-byte).
 app/src/i18n/*.json text eol=lf
 crates/core/tests/fixtures/*.json text eol=lf
+# Release-check fixtures stay byte-for-byte as `tauri signer` signed them.
+app/scripts/fixtures/** -text

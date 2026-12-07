@@ -109,20 +109,35 @@ jobs:
           cargo build --release --locked -p replica-sync-cli
           gh release upload "${{ github.ref_name }}" target/release/replica-sync-cli.exe --clobber
 
-  # SHA256SUMS.txt over every file in the draft, once all of them are there.
+  # Once every file is in the draft: check latest.json and the signatures, then attach
+  # SHA256SUMS.txt over every file.
   checksums:
     needs: [draft, build]
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Download the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir "$RUNNER_TEMP/assets"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets"
+      # The two build jobs each rewrite latest.json in the draft, which can lose one platform.
+      # Fails unless it lists both, for this tag, and every signature is by the configured key.
+      - name: Check latest.json and the signatures
+        run: node app/scripts/verify-release.mjs "$RUNNER_TEMP/assets" "$GITHUB_REF_NAME" app/src-tauri/tauri.conf.json
       - name: Attach SHA256SUMS.txt
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir "$RUNNER_TEMP/assets" && cd "$RUNNER_TEMP/assets"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          cd "$RUNNER_TEMP/assets"
           rm -f SHA256SUMS.txt
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
