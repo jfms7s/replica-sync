@@ -587,14 +587,7 @@ mod tests {
         rep.unlisted.push(rel("OldTrip/Thumbs.db"));
         rep.unlisted.push(rel("Deep/sub/Temp"));
         let out = diff(&snap(vec![]), &rep, CaseMode::Sensitive);
-        let rmdirs: Vec<&str> = out
-            .iter()
-            .filter_map(|c| match c {
-                Change::RmDir { path } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rmdirs, vec!["Gone"]);
+        assert_eq!(rmdirs(&out), vec!["Gone"]);
         assert!(
             out.iter().any(
                 |c| matches!(c, Change::Delete { path, .. } if path.as_str() == "OldTrip/p.jpg")
@@ -621,14 +614,34 @@ mod tests {
         });
         let src = snap(vec![file("B/x", 1, T0)]); // file vs folder: blocked key B/x
         let out = diff(&src, &rep, CaseMode::Sensitive);
-        let rmdirs: Vec<&str> = out
-            .iter()
+        assert_eq!(rmdirs(&out), vec!["Free"]);
+    }
+
+    fn rmdirs(out: &[Change]) -> Vec<&str> {
+        out.iter()
             .filter_map(|c| match c {
                 Change::RmDir { path } => Some(path.as_str()),
                 _ => None,
             })
-            .collect();
-        assert_eq!(rmdirs, vec!["Free"]);
+            .collect()
+    }
+
+    fn assert_no_rmdir(out: &[Change]) {
+        assert!(
+            !out.iter().any(|c| matches!(c, Change::RmDir { .. })),
+            "{out:?}"
+        );
+    }
+
+    fn assert_only_a_case_collision_skip(out: &[Change]) {
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(
+            &out[0],
+            Change::Skipped {
+                reason: SkipReason::CaseCollision,
+                ..
+            }
+        ));
     }
 
     fn deletes(out: &[Change]) -> Vec<&str> {
@@ -662,10 +675,7 @@ mod tests {
             .collect();
         assert_eq!(skipped.len(), 1, "{out:?}");
         assert!(deletes(&out).is_empty(), "{out:?}");
-        assert!(
-            !out.iter().any(|c| matches!(c, Change::RmDir { .. })),
-            "{out:?}"
-        );
+        assert_no_rmdir(&out);
     }
 
     #[test]
@@ -711,14 +721,7 @@ mod tests {
             file("x/f", 1, T0),
         ]);
         let out = diff(&src, &rep, CaseMode::Insensitive);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert!(matches!(
-            &out[0],
-            Change::Skipped {
-                reason: SkipReason::CaseCollision,
-                ..
-            }
-        ));
+        assert_only_a_case_collision_skip(&out);
     }
 
     #[test]
@@ -735,10 +738,7 @@ mod tests {
         rep.leftovers.push(file("L/a.replica-sync.tmp", 1, T0));
         let out = diff(&snap(vec![]), &rep, CaseMode::Insensitive);
         assert!(deletes(&out).is_empty(), "{out:?}");
-        assert!(
-            !out.iter().any(|c| matches!(c, Change::RmDir { .. })),
-            "{out:?}"
-        );
+        assert_no_rmdir(&out);
     }
 
     #[test]
@@ -906,14 +906,7 @@ mod tests {
             file("photos/old.jpg", 1, T0),
         ]);
         let out = diff(&src, &rep, CaseMode::Insensitive);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert!(matches!(
-            &out[0],
-            Change::Skipped {
-                reason: SkipReason::CaseCollision,
-                ..
-            }
-        ));
+        assert_only_a_case_collision_skip(&out);
     }
 
     #[test]
