@@ -351,6 +351,15 @@ mod tests {
         spot_check(plan, report, &ctx, limits, on_progress)
     }
 
+    /// A run that copied `a.txt` ("alpha") from source to replica.
+    fn applied_alpha() -> (Fx, Control, Plan, RunReport) {
+        let f = fx();
+        write_file(&f.src, "a.txt", b"alpha", T0);
+        let control = Control::default();
+        let (plan, report) = apply(&f, &control);
+        (f, control, plan, report)
+    }
+
     /// `check` with the default limits and no progress listener.
     fn check_default(f: &Fx, plan: &Plan, report: &mut RunReport, control: &Control) -> SpotCheck {
         check(
@@ -422,10 +431,7 @@ mod tests {
 
     #[test]
     fn a_copy_of_the_wrong_length_is_a_mismatch() {
-        let f = fx();
-        write_file(&f.src, "a.txt", b"alpha", T0);
-        let control = Control::default();
-        let (plan, mut report) = apply(&f, &control);
+        let (f, control, plan, mut report) = applied_alpha();
         fs::write(f.rep.join("a.txt"), b"alph").unwrap();
         let found = check_default(&f, &plan, &mut report, &control);
         assert_eq!(found.mismatched, 1);
@@ -433,10 +439,7 @@ mod tests {
 
     #[test]
     fn a_source_changed_since_the_copy_is_left_out() {
-        let f = fx();
-        write_file(&f.src, "a.txt", b"alpha", T0);
-        let control = Control::default();
-        let (plan, mut report) = apply(&f, &control);
+        let (f, control, plan, mut report) = applied_alpha();
         write_file(&f.src, "a.txt", b"other", T0 + 60);
         let found = check_default(&f, &plan, &mut report, &control);
         assert_eq!(found, SpotCheck::default());
