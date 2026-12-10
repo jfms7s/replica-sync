@@ -1,9 +1,10 @@
 //! Turn Delete+Create pairs into renames, and whole moved folders into one rename.
 
 use crate::model::CaseMode;
-use crate::model::{Change, Kind, MoveKind, RelPath, Snapshot, fold, times_match};
+use crate::model::{Change, Entry, Kind, MoveKind, RelPath, Snapshot, fold, times_match};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 pub fn detect_moves(
     changes: Vec<Change>,
@@ -31,76 +32,84 @@ fn name_key(p: &RelPath, case: CaseMode) -> Cow<'_, str> {
     }
 }
 
-fn pair_file_moves(changes: Vec<Change>, case: CaseMode) -> Vec<Change> {
-    let moves: Vec<(usize, usize, Change)> = {
-        type Buckets<'a> = HashMap<(Cow<'a, str>, u64), Vec<Candidate<'a>>>;
-        let (mut creates, mut deletes): (Buckets, Buckets) = Default::default();
-        for (index, c) in changes.iter().enumerate() {
-            let (bucket, path, size, mtime_ns) = match c {
-                Change::Create {
-                    path,
-                    size,
-                    mtime_ns,
-                } => (&mut creates, path, size, mtime_ns),
-                Change::Delete {
-                    path,
-                    size,
-                    mtime_ns,
-                } => (&mut deletes, path, size, mtime_ns),
-                _ => continue,
-            };
-            bucket
-                .entry((name_key(path, case), *size))
-                .or_default()
-                .push(Candidate {
-                    mtime_ns: *mtime_ns,
-                    index,
-                    path,
-                });
-        }
-        let window = |sorted: &[Candidate<'_>], m: i64| {
-            let lo = sorted.partition_point(|c| c.mtime_ns < m && !times_match(c.mtime_ns, m));
-            let hi = sorted.partition_point(|c| c.mtime_ns <= m || times_match(c.mtime_ns, m));
-            lo..hi
-        };
-        let mut moves = Vec::new();
-        for (key, dels) in deletes {
-            let Some(mut crs) = creates.remove(&key) else {
-                continue;
-            };
-            // Each bucket sorted by mtime: the changes within the 2 s window of
-            // an mtime are one contiguous run, found by two binary searches.
-            let mut dels = dels;
-            dels.sort_by_key(|c| (c.mtime_ns, c.index));
-            crs.sort_by_key(|c| (c.mtime_ns, c.index));
-            for d in &dels {
-                // Pairs only when exactly one create is close to this delete and
-                // exactly one delete (this one) is close to that create.
-                let near = window(&crs, d.mtime_ns);
-                if near.len() != 1 {
-                    continue;
-                }
-                let c = &crs[near.start];
-                if window(&dels, c.mtime_ns).len() == 1 {
-                    moves.push((
-                        d.index,
-                        c.index,
-                        Change::Move {
-                            from: d.path.clone(),
-                            to: c.path.clone(),
-                            kind: MoveKind::File {
-                                size: key.1,
-                                mtime_ns: c.mtime_ns,
-                            },
-                        },
-                    ));
-                }
-            }
-        }
-        moves.sort_unstable_by_key(|(d, c, _)| (*d, *c));
-        moves
-    };
+type Buckets<'a> = HashMap<(Cow<'a, str>, u64), Vec<Candidate<'a>>>;
 
+/// Groups the creates and deletes by (file name, size), the pairing key.
+fn bucket_candidates(changes: &[Change], case: CaseMode) -> (Buckets<'_>, Buckets<'_>) {
+    let (mut creates, mut deletes): (Buckets, Buckets) = Default::default();
+    for (index, c) in changes.iter().enumerate() {
+        let (bucket, path, size, mtime_ns) = match c {
+            Change::Create {
+                path,
+                size,
+                mtime_ns,
+            } => (&mut creates, path, size, mtime_ns),
+            Change::Delete {
+                path,
+                size,
+                mtime_ns,
+            } => (&mut deletes, path, size, mtime_ns),
+            _ => continue,
+        };
+        bucket
+            .entry((name_key(path, case), *size))
+            .or_default()
+            .push(Candidate {
+                mtime_ns: *mtime_ns,
+                index,
+                path,
+            });
+    }
+    (creates, deletes)
+}
+
+/// The run of `sorted` (by mtime) whose mtimes match `m` within the tolerance,
+/// found by two binary searches.
+fn window(sorted: &[Candidate<'_>], m: i64) -> Range<usize> {
+    let lo = sorted.partition_point(|c| c.mtime_ns < m && !times_match(c.mtime_ns, m));
+    let hi = sorted.partition_point(|c| c.mtime_ns <= m || times_match(c.mtime_ns, m));
+    lo..hi
+}
+
+/// Pairs the deletes and creates of one bucket: a delete pairs only when
+/// exactly one create is close to it and exactly one delete (this one) is
+/// close to that create. Returns `(delete index, create index, Move)`.
+fn pair_bucket(
+    size: u64,
+    mut dels: Vec<Candidate<'_>>,
+    mut crs: Vec<Candidate<'_>>,
+) -> Vec<(usize, usize, Change)> {
+    // Each bucket sorted by mtime: the changes within the 2 s window of
+    // an mtime are one contiguous run.
+    dels.sort_by_key(|c| (c.mtime_ns, c.index));
+    crs.sort_by_key(|c| (c.mtime_ns, c.index));
+    let mut moves = Vec::new();
+    for d in &dels {
+        let near = window(&crs, d.mtime_ns);
+        if near.len() != 1 {
+            continue;
+        }
+        let c = &crs[near.start];
+        if window(&dels, c.mtime_ns).len() == 1 {
+            moves.push((
+                d.index,
+                c.index,
+                Change::Move {
+                    from: d.path.clone(),
+                    to: c.path.clone(),
+                    kind: MoveKind::File {
+                        size,
+                        mtime_ns: c.mtime_ns,
+                    },
+                },
+            ));
+        }
+    }
+    moves
+}
+
+/// Drops the paired creates and deletes and appends the moves that replace them.
+fn apply_file_moves(changes: Vec<Change>, moves: Vec<(usize, usize, Change)>) -> Vec<Change> {
     let mut consumed = vec![false; changes.len()];
     for (d, c, _) in &moves {
         consumed[*d] = true;
@@ -115,167 +124,264 @@ fn pair_file_moves(changes: Vec<Change>, case: CaseMode) -> Vec<Change> {
         .collect()
 }
 
+fn pair_file_moves(changes: Vec<Change>, case: CaseMode) -> Vec<Change> {
+    let moves = {
+        let (mut creates, deletes) = bucket_candidates(&changes, case);
+        let mut moves = Vec::new();
+        for (key, dels) in deletes {
+            if let Some(crs) = creates.remove(&key) {
+                moves.extend(pair_bucket(key.1, dels, crs));
+            }
+        }
+        moves.sort_unstable_by_key(|(d, c, _)| (*d, *c));
+        moves
+    };
+    apply_file_moves(changes, moves)
+}
+
+/// A file move that keeps its name and changes folder: the only kind that can
+/// be part of a folder rename.
+fn folder_relocation<'a>(c: &'a Change, case: CaseMode) -> Option<(&'a RelPath, &'a RelPath)> {
+    let Change::Move {
+        from,
+        to,
+        kind: MoveKind::File { .. },
+    } = c
+    else {
+        return None;
+    };
+    if case.key(from) == case.key(to) {
+        return None; // capital-letters-only rename
+    }
+    // Renamed in capital letters as it moved: a folder rename would
+    // carry the old spelling along, so it stays a move of its own.
+    (from.name() == to.name()).then_some((from, to))
+}
+
+/// Records each ancestor pair of a moved file as a candidate folder rename,
+/// walking up while the folder names stay the same.
+fn add_ancestor_candidates(
+    candidates: &mut BTreeSet<(usize, RelPath, RelPath)>,
+    from: &RelPath,
+    to: &RelPath,
+) {
+    let (mut x, mut y) = (from.parent(), to.parent());
+    while let (Some(px), Some(py)) = (x, y) {
+        if px.is_root() || py.is_root() {
+            break;
+        }
+        candidates.insert((px.depth(), px.clone(), py.clone()));
+        if px.name() != py.name() {
+            break;
+        }
+        (x, y) = (px.parent(), py.parent());
+    }
+}
+
+/// What a replica entry under folder X contributes to a whole-folder move.
+enum Carried {
+    File(u64),
+    Folder,
+}
+
+/// The replica and source facts the folder-rename checks consult.
+struct FolderMoves<'a> {
+    replica: &'a Snapshot,
+    case: CaseMode,
+    /// Key of each relocated file's replica path to its key at the new place.
+    move_to: HashMap<String, String>,
+    src_keys: HashSet<String>,
+    src_dirs: HashSet<String>,
+    rep_keys: HashSet<String>,
+    /// An unreadable entry, or one a skip rule hides (leftovers included), at or
+    /// under X must not be carried along by a rename: the skipped entry would
+    /// land where its rule no longer matches it.
+    blocked: PathTree,
+}
+
+/// The accepted folder renames and their X and Y folders, for
+/// "overlaps an accepted move" lookups.
+#[derive(Default)]
+struct Accepted {
+    done: Vec<(RelPath, RelPath, u32, u64)>,
+    done_x: PathTree,
+    done_y: PathTree,
+}
+
+impl<'a> FolderMoves<'a> {
+    fn new(
+        source: &Snapshot,
+        replica: &'a Snapshot,
+        case: CaseMode,
+        move_to: HashMap<String, String>,
+    ) -> Self {
+        let keys = |snap: &Snapshot, only_dirs: bool| -> HashSet<String> {
+            snap.entries
+                .iter()
+                .filter(|e| !only_dirs || e.kind == Kind::Dir)
+                .map(|e| case.key(&e.rel))
+                .collect()
+        };
+        let blocked = PathTree(
+            replica
+                .problems
+                .iter()
+                .map(|p| &p.rel)
+                .chain(&replica.unlisted)
+                .chain(replica.leftovers.iter().map(|e| &e.rel))
+                .map(|r| case.key(r))
+                .collect(),
+        );
+        Self {
+            replica,
+            case,
+            move_to,
+            src_keys: keys(source, false),
+            src_dirs: keys(source, true),
+            rep_keys: keys(replica, false),
+            blocked,
+        }
+    }
+
+    fn is_rep_dir(&self, x: &RelPath) -> bool {
+        self.replica
+            .entries
+            .binary_search_by(|e| e.rel.cmp(x))
+            .is_ok_and(|i| self.replica.entries[i].kind == Kind::Dir)
+    }
+
+    fn has_problem(&self, x: &RelPath) -> bool {
+        let kx = self.case.key(x);
+        self.blocked.0.contains(&kx) || self.blocked.has_below(&kx)
+    }
+
+    /// Whether the entry `e` under X goes to its place under Y: a file moved
+    /// there, or a folder the source has there.
+    fn carried(&self, e: &Entry, x: &RelPath, y: &RelPath) -> Option<Carried> {
+        let target = self.case.key(&y.join(e.rel.strip_dir(x)?));
+        match e.kind {
+            Kind::File if self.move_to.get(&self.case.key(&e.rel)) == Some(&target) => {
+                Some(Carried::File(e.size))
+            }
+            Kind::Dir if self.src_dirs.contains(&target) => Some(Carried::Folder),
+            _ => None,
+        }
+    }
+
+    /// The files and bytes under replica folder X when every entry there goes
+    /// to the same place under Y (files moved there, folders on the source);
+    /// `None` when one doesn't, or when the count doesn't fit the move's fields.
+    fn moves_whole(&self, x: &RelPath, y: &RelPath) -> Option<(u32, u64)> {
+        let prefix = format!("{x}/");
+        let entries = &self.replica.entries;
+        let start = entries.partition_point(|e| e.rel.as_str() < prefix.as_str());
+        let under = entries[start..]
+            .iter()
+            .take_while(|e| e.rel.as_str().starts_with(&prefix));
+        let (mut files, mut bytes) = (0u32, 0u64);
+        for e in under {
+            if let Carried::File(size) = self.carried(e, x, y)? {
+                files = files.checked_add(1)?;
+                bytes = bytes.checked_add(size)?;
+            }
+        }
+        (files > 0).then_some((files, bytes))
+    }
+
+    /// Whether renaming X to Y is allowed at all, before looking inside X.
+    fn may_rename(&self, x: &RelPath, y: &RelPath, accepted: &Accepted) -> bool {
+        !(x.is_within(y) || y.is_within(x) || !self.is_rep_dir(x) || self.has_problem(x))
+            && !self.src_keys.contains(&self.case.key(x))
+            && !self.rep_keys.contains(&self.case.key(y))
+            && !accepted.done_x.overlaps(x.as_str())
+            && !accepted.done_y.overlaps(y.as_str())
+    }
+
+    fn accept(&self, candidates: BTreeSet<(usize, RelPath, RelPath)>) -> Accepted {
+        let mut accepted = Accepted::default();
+        for (_, x, y) in candidates {
+            if !self.may_rename(&x, &y, &accepted) {
+                continue;
+            }
+            if let Some((files, bytes)) = self.moves_whole(&x, &y) {
+                accepted.done_x.0.insert(x.as_str().to_owned());
+                accepted.done_y.0.insert(y.as_str().to_owned());
+                accepted.done.push((x, y, files, bytes));
+            }
+        }
+        accepted
+    }
+
+    /// Drops the per-file moves, RmDirs and MkDirs the accepted renames cover
+    /// and appends the folder moves.
+    fn rewrite(&self, changes: Vec<Change>, accepted: Accepted) -> Vec<Change> {
+        let Accepted {
+            done,
+            done_x,
+            done_y,
+        } = accepted;
+        let in_x = |p: &RelPath| done_x.at_or_above(p.as_str()).is_some();
+        let x_of_y: HashMap<&str, &RelPath> =
+            done.iter().map(|(x, y, ..)| (y.as_str(), x)).collect();
+        let rep_dirs: HashSet<String> = self
+            .replica
+            .entries
+            .iter()
+            .filter(|e| e.kind == Kind::Dir)
+            .map(|e| self.case.key(&e.rel))
+            .collect();
+        // A MkDir under Y is covered only when it is one of X's folders being renamed.
+        // Accepted Y folders never overlap, so at most one holds `p`.
+        let covered_by_rename = |p: &RelPath| match done_y.at_or_above(p.as_str()) {
+            None => false,
+            Some(y) => match p.as_str().strip_prefix(y).and_then(|r| r.strip_prefix('/')) {
+                None => true,
+                Some(rest) => rep_dirs.contains(&self.case.key(&x_of_y[y].join(rest))),
+            },
+        };
+        let mut out: Vec<Change> = changes
+            .into_iter()
+            .filter(|c| match c {
+                Change::Move {
+                    from,
+                    kind: MoveKind::File { .. },
+                    ..
+                } => !in_x(from),
+                Change::RmDir { path } => !in_x(path),
+                Change::MkDir { path } => !covered_by_rename(path),
+                _ => true,
+            })
+            .collect();
+        out.extend(done.into_iter().map(|(x, y, files, bytes)| Change::Move {
+            from: x,
+            to: y,
+            kind: MoveKind::Dir { files, bytes },
+        }));
+        out
+    }
+}
+
 fn collapse_folder_moves(
     changes: Vec<Change>,
     source: &Snapshot,
     replica: &Snapshot,
     case: CaseMode,
 ) -> Vec<Change> {
-    let k = |r: &RelPath| case.key(r);
     let mut move_to: HashMap<String, String> = HashMap::new();
     let mut candidates: BTreeSet<(usize, RelPath, RelPath)> = BTreeSet::new();
-    for c in &changes {
-        let Change::Move {
-            from,
-            to,
-            kind: MoveKind::File { .. },
-        } = c
-        else {
-            continue;
-        };
-        if k(from) == k(to) {
-            continue; // capital-letters-only rename
-        }
-        if from.name() != to.name() {
-            // Renamed in capital letters as it moved: a folder rename would
-            // carry the old spelling along, so it stays a move of its own.
-            continue;
-        }
-        move_to.insert(k(from), k(to));
-        let (mut x, mut y) = (from.parent(), to.parent());
-        while let (Some(px), Some(py)) = (x, y) {
-            if px.is_root() || py.is_root() {
-                break;
-            }
-            candidates.insert((px.depth(), px.clone(), py.clone()));
-            if px.name() != py.name() {
-                break;
-            }
-            (x, y) = (px.parent(), py.parent());
-        }
+    for (from, to) in changes.iter().filter_map(|c| folder_relocation(c, case)) {
+        move_to.insert(case.key(from), case.key(to));
+        add_ancestor_candidates(&mut candidates, from, to);
     }
     if candidates.is_empty() {
         return changes;
     }
-
-    let src_keys: HashSet<String> = source.entries.iter().map(|e| k(&e.rel)).collect();
-    let src_dirs: HashSet<String> = source
-        .entries
-        .iter()
-        .filter(|e| e.kind == Kind::Dir)
-        .map(|e| k(&e.rel))
-        .collect();
-    let rep_keys: HashSet<String> = replica.entries.iter().map(|e| k(&e.rel)).collect();
-    let is_rep_dir = |x: &RelPath| {
-        replica
-            .entries
-            .binary_search_by(|e| e.rel.cmp(x))
-            .is_ok_and(|i| replica.entries[i].kind == Kind::Dir)
-    };
-
-    // An unreadable entry, or one a skip rule hides (leftovers included), at or
-    // under X must not be carried along by a rename: the skipped entry would
-    // land where its rule no longer matches it.
-    let blocked = PathTree(
-        replica
-            .problems
-            .iter()
-            .map(|p| &p.rel)
-            .chain(&replica.unlisted)
-            .chain(replica.leftovers.iter().map(|e| &e.rel))
-            .map(k)
-            .collect(),
-    );
-    let has_problem = |x: &RelPath| {
-        let kx = k(x);
-        blocked.0.contains(&kx) || blocked.has_below(&kx)
-    };
-
-    // The files and bytes under replica folder X when every entry there goes
-    // to the same place under Y (files moved there, folders on the source);
-    // `None` when one doesn't, or when the count doesn't fit the move's fields.
-    let moves_whole = |x: &RelPath, y: &RelPath| -> Option<(u32, u64)> {
-        let prefix = format!("{x}/");
-        let start = replica
-            .entries
-            .partition_point(|e| e.rel.as_str() < prefix.as_str());
-        let under = replica.entries[start..]
-            .iter()
-            .take_while(|e| e.rel.as_str().starts_with(&prefix));
-        let (mut files, mut bytes) = (0u32, 0u64);
-        for e in under {
-            let target = k(&y.join(e.rel.strip_dir(x)?));
-            match e.kind {
-                Kind::File if move_to.get(&k(&e.rel)) == Some(&target) => {
-                    files = files.checked_add(1)?;
-                    bytes = bytes.checked_add(e.size)?;
-                }
-                Kind::Dir if src_dirs.contains(&target) => {}
-                _ => return None,
-            }
-        }
-        (files > 0).then_some((files, bytes))
-    };
-
-    let mut done: Vec<(RelPath, RelPath, u32, u64)> = Vec::new();
-    // The accepted X and Y folders, for "overlaps an accepted move" lookups.
-    let (mut done_x, mut done_y) = (PathTree::default(), PathTree::default());
-    for (_, x, y) in candidates {
-        if x.is_within(&y) || y.is_within(&x) || !is_rep_dir(&x) || has_problem(&x) {
-            continue;
-        }
-        if src_keys.contains(&k(&x)) || rep_keys.contains(&k(&y)) {
-            continue;
-        }
-        if done_x.overlaps(x.as_str()) || done_y.overlaps(y.as_str()) {
-            continue;
-        }
-        if let Some((files, bytes)) = moves_whole(&x, &y) {
-            done_x.0.insert(x.as_str().to_owned());
-            done_y.0.insert(y.as_str().to_owned());
-            done.push((x, y, files, bytes));
-        }
-    }
-    if done.is_empty() {
+    let folders = FolderMoves::new(source, replica, case, move_to);
+    let accepted = folders.accept(candidates);
+    if accepted.done.is_empty() {
         return changes;
     }
-
-    let in_x = |p: &RelPath| done_x.at_or_above(p.as_str()).is_some();
-    let x_of_y: HashMap<&str, &RelPath> = done.iter().map(|(x, y, ..)| (y.as_str(), x)).collect();
-    let rep_dirs: HashSet<String> = replica
-        .entries
-        .iter()
-        .filter(|e| e.kind == Kind::Dir)
-        .map(|e| k(&e.rel))
-        .collect();
-    // A MkDir under Y is covered only when it is one of X's folders being renamed.
-    // Accepted Y folders never overlap, so at most one holds `p`.
-    let covered_by_rename = |p: &RelPath| match done_y.at_or_above(p.as_str()) {
-        None => false,
-        Some(y) => match p.as_str().strip_prefix(y).and_then(|r| r.strip_prefix('/')) {
-            None => true,
-            Some(rest) => rep_dirs.contains(&k(&x_of_y[y].join(rest))),
-        },
-    };
-    let mut out: Vec<Change> = changes
-        .into_iter()
-        .filter(|c| match c {
-            Change::Move {
-                from,
-                kind: MoveKind::File { .. },
-                ..
-            } => !in_x(from),
-            Change::RmDir { path } => !in_x(path),
-            Change::MkDir { path } => !covered_by_rename(path),
-            _ => true,
-        })
-        .collect();
-    out.extend(done.into_iter().map(|(x, y, files, bytes)| Change::Move {
-        from: x,
-        to: y,
-        kind: MoveKind::Dir { files, bytes },
-    }));
-    out
+    folders.rewrite(changes, accepted)
 }
 
 /// A set of folder paths answering "is a member at, above or below this path"
