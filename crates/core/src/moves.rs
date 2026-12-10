@@ -141,7 +141,7 @@ fn pair_file_moves(changes: Vec<Change>, case: CaseMode) -> Vec<Change> {
 
 /// A file move that keeps its name and changes folder: the only kind that can
 /// be part of a folder rename.
-fn folder_relocation<'a>(c: &'a Change, case: CaseMode) -> Option<(&'a RelPath, &'a RelPath)> {
+fn folder_relocation(c: &Change, case: CaseMode) -> Option<(&RelPath, &RelPath)> {
     let Change::Move {
         from,
         to,
