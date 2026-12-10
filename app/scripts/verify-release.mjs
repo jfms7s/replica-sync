@@ -190,6 +190,79 @@ const readKey = (pubkey) => {
 /** The INSTALLERS row an updater entry `p` (`<os>-<arch>[-<installer>]`) must point at, if any. */
 const installerFor = (p) => INSTALLERS.find(([platform]) => p.startsWith(`${platform.split('-')[0]}-`));
 
+/** The file name a latest.json entry's `url` ends in, or '' when it is not a url. */
+const assetOf = (url) => {
+  try {
+    return decodeURIComponent(new URL(url).pathname.split('/').pop());
+  } catch {
+    return ''; // reported as naming no asset
+  }
+};
+
+/**
+ * Checks the signature of the latest.json entry `p` for the asset `asset` (when it is in the
+ * release): present, unpadded by whitespace, valid for the asset and the same as its .sig file.
+ */
+const checkEntrySignature = ({ dir, files, check, problems }, p, entry, asset, found) => {
+  const sig = entry.signature;
+  if (typeof sig !== 'string' || sig.trim() === '') {
+    problems.push(`latest.json ${p} has no signature`);
+  } else if (sig !== sig.trim()) {
+    problems.push(`latest.json ${p} has whitespace around its signature, which the updater does not accept`);
+  } else if (found) {
+    check(`latest.json ${p}`, sig, asset);
+    const sigFile = `${asset}.sig`;
+    if (files.has(sigFile) && readSigFile(dir, sigFile) !== sig) {
+      problems.push(`latest.json ${p} has a signature that is not the one in ${sigFile}`);
+    }
+  }
+};
+
+/** Checks that the latest.json entry `p` points at the release's own download url of an installer for `p`. */
+const checkEntryUrl = ({ repo, tag, problems }, p, entry, asset) => {
+  if (asset === '') return;
+  if (entry.url !== releaseAssetUrl(repo, tag, asset)) {
+    problems.push(`latest.json ${p} url "${entry.url}" is not ${releaseAssetUrl(repo, tag, asset)}`);
+  }
+  const installer = installerFor(p);
+  if (!installer) return;
+  if (!installer[2].test(asset)) {
+    problems.push(`latest.json ${p} url "${entry.url}" is not the ${installer[0]} installer (${installer[1]})`);
+  }
+};
+
+/** Every problem with the latest.json entry `p`, in the order they are reported. */
+const checkEntry = (ctx, p, entry) => {
+  const asset = assetOf(entry.url);
+  const found = asset !== '' && ctx.files.has(asset);
+  checkEntrySignature(ctx, p, entry, asset, found);
+  if (!found) ctx.problems.push(`latest.json ${p} url "${entry.url}" names no asset in the release`);
+  checkEntryUrl(ctx, p, entry, asset);
+  if (!installerFor(p)) ctx.problems.push(`latest.json has a ${p} entry, which is not a platform this app ships`);
+};
+
+/** The parsed latest.json in `dir`, or a problem saying why it is not there or not JSON. */
+const readLatest = (dir, files) => {
+  if (!files.has('latest.json')) return { problem: 'latest.json is not in the release' };
+  try {
+    return { latest: JSON.parse(readFileSync(join(dir, 'latest.json'), 'utf8')) };
+  } catch (e) {
+    return { problem: `latest.json is not valid JSON (${e.message})` };
+  }
+};
+
+/** Checks every platform's entry: the ones this app ships must be there, and any other must still hold. */
+const checkPlatforms = (ctx, platforms) => {
+  // The updater reads `<os>-<arch>-<installer>` before `<os>-<arch>`, so every entry must hold.
+  for (const p of PLATFORMS) {
+    if (platforms[p]) checkEntry(ctx, p, platforms[p]);
+    else ctx.problems.push(`latest.json has no ${p} entry`);
+  }
+  for (const [p, entry] of Object.entries(platforms)) {
+    if (!PLATFORMS.includes(p)) checkEntry(ctx, p, entry ?? {});
+  }
+};
+
 /**
  * Every problem found in the release `tag` of the GitHub repo `repo` (`owner/name`) whose assets
  * are in `dir` (an empty list: good to publish).
@@ -204,53 +277,11 @@ export function verifyRelease({ dir, tag, repo, pubkey, chunkSize }) {
 
   checkSigFiles(dir, files, check, problems);
 
-  if (!files.has('latest.json')) return [...problems, 'latest.json is not in the release'];
-  let latest;
-  try {
-    latest = JSON.parse(readFileSync(join(dir, 'latest.json'), 'utf8'));
-  } catch (e) {
-    return [...problems, `latest.json is not valid JSON (${e.message})`];
-  }
+  const { latest, problem } = readLatest(dir, files);
+  if (problem) return [...problems, problem];
   if (latest.version !== version) problems.push(`latest.json says version "${latest.version}" but the tag is ${tag}`);
 
-  const checkEntry = (p, entry) => {
-    let asset = '';
-    try {
-      asset = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
-    } catch { /* reported below */ }
-    const found = asset !== '' && files.has(asset);
-    const sig = entry.signature;
-    if (typeof sig !== 'string' || sig.trim() === '') {
-      problems.push(`latest.json ${p} has no signature`);
-    } else if (sig !== sig.trim()) {
-      problems.push(`latest.json ${p} has whitespace around its signature, which the updater does not accept`);
-    } else if (found) {
-      check(`latest.json ${p}`, sig, asset);
-      const sigFile = `${asset}.sig`;
-      if (files.has(sigFile) && readSigFile(dir, sigFile) !== sig) {
-        problems.push(`latest.json ${p} has a signature that is not the one in ${sigFile}`);
-      }
-    }
-    if (!found) problems.push(`latest.json ${p} url "${entry.url}" names no asset in the release`);
-    if (asset !== '' && entry.url !== releaseAssetUrl(repo, tag, asset)) {
-      problems.push(`latest.json ${p} url "${entry.url}" is not ${releaseAssetUrl(repo, tag, asset)}`);
-    }
-    const installer = installerFor(p);
-    if (!installer) {
-      problems.push(`latest.json has a ${p} entry, which is not a platform this app ships`);
-    } else if (asset !== '' && !installer[2].test(asset)) {
-      problems.push(`latest.json ${p} url "${entry.url}" is not the ${installer[0]} installer (${installer[1]})`);
-    }
-  };
-  // The updater reads `<os>-<arch>-<installer>` before `<os>-<arch>`, so every entry must hold.
-  const platforms = latest.platforms ?? {};
-  for (const p of PLATFORMS) {
-    if (platforms[p]) checkEntry(p, platforms[p]);
-    else problems.push(`latest.json has no ${p} entry`);
-  }
-  for (const [p, entry] of Object.entries(platforms)) {
-    if (!PLATFORMS.includes(p)) checkEntry(p, entry ?? {});
-  }
+  checkPlatforms({ dir, files, check, problems, repo, tag }, latest.platforms ?? {});
   return problems;
 }
 

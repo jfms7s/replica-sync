@@ -6,7 +6,7 @@ import { errorText } from '../reasons';
 import { ChangeLines, CountBadges } from './NodeParts';
 
 /** Most matches asked for at once; the rest are counted, not listed. */
-export const FIND_LIMIT = 200;
+const FIND_LIMIT = 200;
 const DEBOUNCE_MS = 150;
 
 /**

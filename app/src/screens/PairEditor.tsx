@@ -7,36 +7,36 @@ import Modal from '../components/Modal';
 import { errorText, isAppError } from '../reasons';
 import { MAX_TRASH_DAYS, parseTrashDays } from '../trashDays';
 
+/** What the text fields start as: the saved pair's, or the defaults for a new one. */
+function initialFields(pair: Pair | null) {
+  return {
+    name: pair?.name ?? '',
+    rules: (pair?.user_rules ?? []).join('\n'),
+    trashDays: String(pair?.trash_days ?? 30),
+  };
+}
+
 export default function PairEditor({ pair, navigate }: { pair: PairView | null; navigate: Navigate }) {
   const { t, tx, lang } = useT();
   // The saved pair: given, or the one this editor has saved (the save below is
   // several steps, so a later one that fails leaves the earlier ones done).
   const [existing, setExisting] = useState<Pair | null>(pair?.pair ?? null);
-  const [name, setName] = useState(existing?.name ?? '');
+  const [initial] = useState(() => initialFields(existing));
+  const [name, setName] = useState(initial.name);
   const [source, setSource] = useState<string | null>(null);
   const [replica, setReplica] = useState<string | null>(null);
   // The second backup disk: its folder when one was chosen, and whether its field is open.
   const [second, setSecond] = useState<string | null>(null);
   const [addingSecond, setAddingSecond] = useState(false);
   const [removing, setRemoving] = useState<number | null>(null);
-  const [rules, setRules] = useState((existing?.user_rules ?? []).join('\n'));
-  const [trashDays, setTrashDays] = useState(String(existing?.trash_days ?? 30));
+  const [rules, setRules] = useState(initial.rules);
+  const [trashDays, setTrashDays] = useState(initial.trashDays);
   const [sameVolumeOk, setSameVolumeOk] = useState(false);
   const [askSameVolume, setAskSameVolume] = useState(false);
-  const [builtins, setBuiltins] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [noDefaults, setNoDefaults] = useState(false);
 
-  useEffect(() => {
-    api.builtinRules().then(setBuiltins).catch((e) => console.error('builtin rules', e));
-    if (!existing) {
-      api.getSettings().then((s) => setTrashDays(String(s.settings.defaultTrashDays))).catch((e) => {
-        console.error('settings', e);
-        setNoDefaults(true);
-      });
-    }
-  }, [existing]);
+  const { builtins, noDefaults } = useEditorDefaults(existing === null, setTrashDays);
 
   // Empty, fractional, below 1 (0 would offer to empty the run just made) or
   // above the maximum is never sent.
@@ -109,23 +109,7 @@ export default function PairEditor({ pair, navigate }: { pair: PairView | null; 
   };
 
   const folderField = (label: string, value: string | null, set: (v: string) => void, current: string | null, extra?: ReactNode) => (
-    <div className="panel" key={label}>
-      <span>{label}</span>
-      <div className="row">
-        <span className="muted">{value ?? current ?? t('editor.notChosen')}</span>
-        {extra}
-        <button onClick={async () => {
-          try {
-            const f = await pickFolder(label);
-            if (f) set(f);
-          } catch (e) {
-            setError(errorText(tx, lang, e));
-          }
-        }}>
-          {current ? t('editor.change') : t('common.browse')}
-        </button>
-      </div>
-    </div>
+    <FolderField key={label} label={label} value={value} current={current} onPick={set} onError={setError} extra={extra} />
   );
 
   // Two backup disks (named Disk A and Disk B), or one that may get a second.
@@ -150,14 +134,13 @@ export default function PairEditor({ pair, navigate }: { pair: PairView | null; 
         slot === 0 ? replica : second,
         pickedFolder(slot === 0 ? setReplica : setSecond),
         currentOf(slot),
-        <>
-          {existing && existing.replicas.length > 1 && (
-            <button onClick={() => setRemoving(slot)}>{t('editor.removeDisk', { disk: diskName(t, slot) })}</button>
-          )}
-          {slot === 1 && addingSecond && existing?.replicas.length === 1 && (
-            <button onClick={() => { setAddingSecond(false); setSecond(null); }}>{t('common.cancel')}</button>
-          )}
-        </>,
+        <DiskButtons
+          slot={slot}
+          replicaCount={existing?.replicas.length ?? null}
+          addingSecond={addingSecond}
+          onRemove={() => setRemoving(slot)}
+          onCancelSecond={() => { setAddingSecond(false); setSecond(null); }}
+        />,
       ))}
       {!rotating && <button onClick={() => setAddingSecond(true)}>{t('editor.addDisk')}</button>}
       <p className="muted">{t('editor.advice')}</p>
@@ -188,29 +171,119 @@ export default function PairEditor({ pair, navigate }: { pair: PairView | null; 
         </div>
       </div>
       {removing !== null && existing?.replicas[removing] && (
-        <Modal
+        <RemoveDiskModal
+          slot={removing}
+          label={existing.replicas[removing].side.label}
           onClose={() => setRemoving(null)}
-          title={t('editor.removeDisk', { disk: diskName(t, removing) })}
-          actions={<>
-            <button onClick={() => setRemoving(null)}>{t('common.cancel')}</button>
-            <button className="primary" onClick={() => void removeDisk(removing)}>{t('editor.removeDiskConfirm')}</button>
-          </>}
-        >
-          {t('editor.removeDiskBody', { disk: diskName(t, removing), label: existing.replicas[removing].side.label })}
-        </Modal>
+          onConfirm={() => void removeDisk(removing)}
+        />
       )}
       {confirmDelete && existing && (
-        <Modal
-          onClose={() => setConfirmDelete(false)}
-          title={t('editor.delete')}
-          actions={<>
-            <button onClick={() => setConfirmDelete(false)}>{t('common.cancel')}</button>
-            <button className="primary" onClick={() => void remove()}>{t('editor.delete')}</button>
-          </>}
-        >
-          {t('editor.deleteConfirm', { name: existing.name })}
-        </Modal>
+        <DeleteModal name={existing.name} onClose={() => setConfirmDelete(false)} onConfirm={() => void remove()} />
       )}
     </main>
+  );
+}
+
+/** The buttons beside a disk's folder: remove it (when there are two) or cancel the second one being added. */
+function DiskButtons({ slot, replicaCount, addingSecond, onRemove, onCancelSecond }: {
+  slot: number;
+  /** How many backup disks the saved pair has; null while it is not saved yet. */
+  replicaCount: number | null;
+  addingSecond: boolean;
+  onRemove: () => void;
+  onCancelSecond: () => void;
+}) {
+  const { t } = useT();
+  return (
+    <>
+      {replicaCount !== null && replicaCount > 1 && (
+        <button onClick={onRemove}>{t('editor.removeDisk', { disk: diskName(t, slot) })}</button>
+      )}
+      {slot === 1 && addingSecond && replicaCount === 1 && <button onClick={onCancelSecond}>{t('common.cancel')}</button>}
+    </>
+  );
+}
+
+function RemoveDiskModal({ slot, label, onClose, onConfirm }: {
+  slot: number;
+  label: string;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useT();
+  return (
+    <Modal
+      onClose={onClose}
+      title={t('editor.removeDisk', { disk: diskName(t, slot) })}
+      actions={<>
+        <button onClick={onClose}>{t('common.cancel')}</button>
+        <button className="primary" onClick={onConfirm}>{t('editor.removeDiskConfirm')}</button>
+      </>}
+    >
+      {t('editor.removeDiskBody', { disk: diskName(t, slot), label })}
+    </Modal>
+  );
+}
+
+function DeleteModal({ name, onClose, onConfirm }: { name: string; onClose: () => void; onConfirm: () => void }) {
+  const { t } = useT();
+  return (
+    <Modal
+      onClose={onClose}
+      title={t('editor.delete')}
+      actions={<>
+        <button onClick={onClose}>{t('common.cancel')}</button>
+        <button className="primary" onClick={onConfirm}>{t('editor.delete')}</button>
+      </>}
+    >
+      {t('editor.deleteConfirm', { name })}
+    </Modal>
+  );
+}
+
+/** The built-in ignore rules, and for a new pair the default trash days; `noDefaults` when those could not be read. */
+function useEditorDefaults(isNew: boolean, setTrashDays: (days: string) => void) {
+  const [builtins, setBuiltins] = useState<string[]>([]);
+  const [noDefaults, setNoDefaults] = useState(false);
+  useEffect(() => {
+    api.builtinRules().then(setBuiltins).catch((e) => console.error('builtin rules', e));
+    if (isNew) {
+      api.getSettings().then((s) => setTrashDays(String(s.settings.defaultTrashDays))).catch((e) => {
+        console.error('settings', e);
+        setNoDefaults(true);
+      });
+    }
+  }, [isNew, setTrashDays]);
+  return { builtins, noDefaults };
+}
+
+/** One folder to choose: the pick not saved yet, else the saved one, with a Browse/Change button. */
+function FolderField({ label, value, current, onPick, onError, extra }: {
+  label: string;
+  value: string | null;
+  current: string | null;
+  onPick: (folder: string) => void;
+  onError: (message: string) => void;
+  extra?: ReactNode;
+}) {
+  const { t, tx, lang } = useT();
+  const browse = async () => {
+    try {
+      const f = await pickFolder(label);
+      if (f) onPick(f);
+    } catch (e) {
+      onError(errorText(tx, lang, e));
+    }
+  };
+  return (
+    <div className="panel">
+      <span>{label}</span>
+      <div className="row">
+        <span className="muted">{value ?? current ?? t('editor.notChosen')}</span>
+        {extra}
+        <button onClick={() => void browse()}>{current ? t('editor.change') : t('common.browse')}</button>
+      </div>
+    </div>
   );
 }
