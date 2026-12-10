@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Builders shared by the unit tests.
 
 use crate::model::{Entry, Kind, RelPath, Snapshot};
