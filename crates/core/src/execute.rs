@@ -356,100 +356,29 @@ pub fn execute(
         made_dirs: HashSet::new(),
     };
     for p in todo {
-        let copy = match &p.change {
-            Change::Create {
-                path,
-                size,
-                mtime_ns,
-            }
-            | Change::Update {
-                path,
-                size,
-                mtime_ns,
-                ..
-            } => Some((path, *size, *mtime_ns)),
-            _ => None,
-        };
-        let full = run.batch.is_full(run.disk.batch_files());
-        if (copy.is_none() || full) && !run.flush(Commit::All) {
+        if !run.step(p) {
             break;
         }
-        if ctx.control.is_paused() {
-            run.disk.park();
-        }
-        if let Some(stop) = run.check_roots() {
-            run.stop(stop);
-            break;
-        }
-        run.progress.current = Some(p.change.path().clone());
-        (run.on_progress)(run.progress);
-        let result = match copy {
-            Some((rel, size, mtime_ns)) => {
-                let replaces = matches!(p.change, Change::Update { .. });
-                let start = run.progress.bytes_done;
-                let r = run.write_copy(p.id, rel, size, mtime_ns, replaces);
-                // Count exactly the planned size: a copy that ends up not
-                // applied is taken out of the total (see also `flush`).
-                run.progress.bytes_done = start + if r.is_ok() { size } else { 0 };
-                if r.is_err() {
-                    run.progress.bytes_total -= size;
-                }
-                r
-            }
-            None => apply_one(&p.change, ctx, &mut run.trash),
-        };
-        let outcome = match result {
-            Ok(()) => Outcome::Applied,
-            Err(Stop::Skip(r)) => Outcome::Skipped(r),
-            Err(Stop::Fail(r)) => Outcome::Failed(r),
-            Err(Stop::Cancelled) => {
-                run.stop(StopReason::Cancelled);
-                break;
-            }
-            Err(Stop::Fatal(r)) => {
-                // A full disk still holds the batch's whole temps: keep the new
-                // files, which need no room in the trash.
-                if r != StopReason::ReplicaFull || run.flush(Commit::CreatesOnly) {
-                    run.stop(r);
-                }
-                run.interrupted(p.id, p.change.path());
-                break;
-            }
-        };
-        if copy.is_some() && outcome == Outcome::Applied {
-            continue; // written to a temp; `flush` reports it
-        }
-        run.record(p.id, p.change.path(), outcome);
     }
-    if run.report.stopped.is_none() {
-        run.flush(Commit::All);
+    run.end_run(plan)
+}
+
+/// A copy's path, planned size and planned mtime; `None` for any other change.
+fn copy_of(change: &Change) -> Option<(&RelPath, u64, i64)> {
+    match change {
+        Change::Create {
+            path,
+            size,
+            mtime_ns,
+        }
+        | Change::Update {
+            path,
+            size,
+            mtime_ns,
+            ..
+        } => Some((path, *size, *mtime_ns)),
+        _ => None,
     }
-    let Run {
-        mut report,
-        trash,
-        disk,
-        progress,
-        on_progress,
-        ..
-    } = run;
-    report.trash_run = trash.run_id().map(str::to_owned);
-    report.durability = disk.durability();
-    // Every copy is durable and renamed into place by now: read some back.
-    if report.stopped.is_none() {
-        progress.current = None;
-        let found = spot_check(
-            plan,
-            &mut report,
-            ctx,
-            SpotCheckLimits::default(),
-            &mut |p| {
-                progress.checking = Some(p);
-                on_progress(progress);
-            },
-        );
-        report.spot_check = Some(found);
-    }
-    report
 }
 
 /// Bytes of temps a batch may hold before it is flushed.
@@ -646,6 +575,122 @@ struct Halt {
 }
 
 impl Run<'_, '_> {
+    /// Applies one planned change; false when the run must end here.
+    fn step(&mut self, p: &Planned) -> bool {
+        let copy = copy_of(&p.change);
+        if !self.begin_change(p, copy.is_none()) {
+            return false;
+        }
+        let result = match copy {
+            Some(copy) => self.copy_change(p, copy),
+            None => apply_one(&p.change, self.ctx, &mut self.trash),
+        };
+        let Some(outcome) = self.settle(p, result) else {
+            return false;
+        };
+        if copy.is_some() && outcome == Outcome::Applied {
+            return true; // written to a temp; `flush` reports it
+        }
+        self.record(p.id, p.change.path(), outcome);
+        true
+    }
+
+    /// The checkpoint before a change: flush the batch when this change cannot
+    /// join it, honour a pause, re-check the roots and report progress. False
+    /// when the run ends instead.
+    fn begin_change(&mut self, p: &Planned, flush_first: bool) -> bool {
+        let full = self.batch.is_full(self.disk.batch_files());
+        if (flush_first || full) && !self.flush(Commit::All) {
+            return false;
+        }
+        if self.ctx.control.is_paused() {
+            self.disk.park();
+        }
+        if let Some(stop) = self.check_roots() {
+            self.stop(stop);
+            return false;
+        }
+        self.progress.current = Some(p.change.path().clone());
+        (self.on_progress)(self.progress);
+        true
+    }
+
+    /// Writes a copy's temp into the batch, keeping the byte counts honest.
+    fn copy_change(
+        &mut self,
+        p: &Planned,
+        (rel, size, mtime_ns): (&RelPath, u64, i64),
+    ) -> Result<(), Stop> {
+        let replaces = matches!(p.change, Change::Update { .. });
+        let start = self.progress.bytes_done;
+        let r = self.write_copy(p.id, rel, size, mtime_ns, replaces);
+        // Count exactly the planned size: a copy that ends up not
+        // applied is taken out of the total (see also `flush`).
+        self.progress.bytes_done = start + if r.is_ok() { size } else { 0 };
+        if r.is_err() {
+            self.progress.bytes_total -= size;
+        }
+        r
+    }
+
+    /// The change's outcome, or `None` when the run ends on it (after
+    /// recording the stop).
+    fn settle(&mut self, p: &Planned, result: Result<(), Stop>) -> Option<Outcome> {
+        match result {
+            Ok(()) => Some(Outcome::Applied),
+            Err(Stop::Skip(r)) => Some(Outcome::Skipped(r)),
+            Err(Stop::Fail(r)) => Some(Outcome::Failed(r)),
+            Err(Stop::Cancelled) => {
+                self.stop(StopReason::Cancelled);
+                None
+            }
+            Err(Stop::Fatal(r)) => {
+                // A full disk still holds the batch's whole temps: keep the new
+                // files, which need no room in the trash.
+                if r != StopReason::ReplicaFull || self.flush(Commit::CreatesOnly) {
+                    self.stop(r);
+                }
+                self.interrupted(p.id, p.change.path());
+                None
+            }
+        }
+    }
+
+    /// Ends the run: flushes what is left, adds the trash and durability notes
+    /// and, when the run was not stopped, reads back a sample of the copies.
+    fn end_run(mut self, plan: &Plan) -> RunReport {
+        if self.report.stopped.is_none() {
+            self.flush(Commit::All);
+        }
+        let ctx = self.ctx;
+        let Run {
+            mut report,
+            trash,
+            disk,
+            progress,
+            on_progress,
+            ..
+        } = self;
+        report.trash_run = trash.run_id().map(str::to_owned);
+        report.durability = disk.durability();
+        // Every copy is durable and renamed into place by now: read some back.
+        if report.stopped.is_none() {
+            progress.current = None;
+            let found = spot_check(
+                plan,
+                &mut report,
+                ctx,
+                SpotCheckLimits::default(),
+                &mut |p| {
+                    progress.checking = Some(p);
+                    on_progress(progress);
+                },
+            );
+            report.spot_check = Some(found);
+        }
+        report
+    }
+
     fn check_roots(&self) -> Option<StopReason> {
         if !self.ctx.control.proceed() {
             Some(StopReason::Cancelled)
@@ -1004,26 +1049,28 @@ fn apply_one(change: &Change, ctx: &ExecContext, trash: &mut TrashWriter) -> Res
         Change::Create { .. } | Change::Update { .. } => {
             unreachable!("copies go through Run::write_copy")
         }
-        Change::MkDir { path } => {
-            // Not following links: the scan never plans a link as a folder.
-            match fs::symlink_metadata(path.to_path(ctx.source_root)) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return Err(Stop::Skip(SkipReason::ChangedSincePreview)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(source_gone_or(
-                        Stop::Skip(SkipReason::DeletedSinceScan),
-                        ctx,
-                    ));
-                }
-                Err(e) => return Err(source_stop(&e, ctx)),
-            }
-            act(ctx, ctx.replica.create_dir_all(path))
-        }
+        Change::MkDir { path } => make_dir(ctx, path),
         Change::Move { from, to, kind } => move_entry(ctx, from, to, kind),
         Change::Delete { path, .. } => delete_file(ctx, path, trash),
         Change::RmDir { path } => remove_dir(ctx, path),
         Change::Skipped { .. } => Ok(()),
     }
+}
+
+fn make_dir(ctx: &ExecContext, path: &RelPath) -> Result<(), Stop> {
+    // Not following links: the scan never plans a link as a folder.
+    match fs::symlink_metadata(path.to_path(ctx.source_root)) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(Stop::Skip(SkipReason::ChangedSincePreview)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(source_gone_or(
+                Stop::Skip(SkipReason::DeletedSinceScan),
+                ctx,
+            ));
+        }
+        Err(e) => return Err(source_stop(&e, ctx)),
+    }
+    act(ctx, ctx.replica.create_dir_all(path))
 }
 
 /// Copies the source into `out`, the temp just created at `tmp`, and sets its
@@ -1700,22 +1747,25 @@ fn replace_with_temp(
     )
 }
 
+/// Whether the move's destination in the source still looks as planned.
+fn move_still_planned(ctx: &ExecContext, to: &RelPath, kind: &MoveKind) -> Result<bool, Stop> {
+    match (kind, fs::symlink_metadata(to.to_path(ctx.source_root))) {
+        (MoveKind::File { size, mtime_ns }, Ok(m)) => {
+            Ok(m.is_file() && m.len() == *size && modified_ns(&m) == *mtime_ns)
+        }
+        (MoveKind::Dir { .. } | MoveKind::DirCaseOnly, Ok(m)) => Ok(m.is_dir()),
+        (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        (_, Err(e)) => Err(source_stop(&e, ctx)),
+    }
+}
+
 fn move_entry(
     ctx: &ExecContext,
     from: &RelPath,
     to: &RelPath,
     kind: &MoveKind,
 ) -> Result<(), Stop> {
-    let root = ctx.replica.path();
-    let still_planned = match (kind, fs::symlink_metadata(to.to_path(ctx.source_root))) {
-        (MoveKind::File { size, mtime_ns }, Ok(m)) => {
-            m.is_file() && m.len() == *size && modified_ns(&m) == *mtime_ns
-        }
-        (MoveKind::Dir { .. } | MoveKind::DirCaseOnly, Ok(m)) => m.is_dir(),
-        (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
-        (_, Err(e)) => return Err(source_stop(&e, ctx)),
-    };
-    if !still_planned {
+    if !move_still_planned(ctx, to, kind)? {
         return Err(Stop::Skip(SkipReason::ChangedSincePreview));
     }
     let from_path = target(ctx, from)?;
@@ -1723,7 +1773,7 @@ fn move_entry(
     if fs::symlink_metadata(&from_path).is_err() {
         return Err(replica_gone_or(
             Stop::Skip(SkipReason::NoLongerInReplica),
-            root,
+            ctx.replica.path(),
         ));
     }
     let case_only = from.fold() == to.fold();
@@ -1732,32 +1782,53 @@ fn move_entry(
     }
     act(ctx, ctx.replica.create_parent(to))?;
     if case_only {
-        if fs::symlink_metadata(case_rename_path(&from_path)).is_ok() {
-            return Err(Stop::Fail(FailReason::TargetExists));
-        }
-        let aside = safety::with_suffix(from, CASE_RENAME_SUFFIX);
-        act(ctx, ctx.replica.rename(from, &aside))?;
-        match ctx.replica.rename(&aside, to) {
-            Ok(()) => Ok(()),
-            Err(e) => match ctx.replica.rename(&aside, from) {
-                Ok(()) => Err(safety_stop(e, root)),
-                Err(_) => {
-                    let e = match e {
-                        SafetyError::Io(e) => e,
-                        e => io::Error::other(e.to_string()),
-                    };
-                    Err(replica_gone_or(
-                        Stop::Fail(FailReason::Io {
-                            detail: stranded_detail(&e, &aside),
-                        }),
-                        root,
-                    ))
-                }
-            },
-        }
+        rename_case_only(ctx, from, to, &from_path)
     } else {
         act(ctx, ctx.replica.rename(from, to))
     }
+}
+
+/// A capital-letters-only rename in two steps, through an intermediate name,
+/// since the two names are one entry on a case-insensitive replica.
+fn rename_case_only(
+    ctx: &ExecContext,
+    from: &RelPath,
+    to: &RelPath,
+    from_path: &Path,
+) -> Result<(), Stop> {
+    if fs::symlink_metadata(case_rename_path(from_path)).is_ok() {
+        return Err(Stop::Fail(FailReason::TargetExists));
+    }
+    let aside = safety::with_suffix(from, CASE_RENAME_SUFFIX);
+    act(ctx, ctx.replica.rename(from, &aside))?;
+    match ctx.replica.rename(&aside, to) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(roll_back_case_rename(ctx, from, &aside, e)),
+    }
+}
+
+/// The second step failed: put the file back under its old name. When that
+/// fails too, the error says where the file now is.
+fn roll_back_case_rename(
+    ctx: &ExecContext,
+    from: &RelPath,
+    aside: &RelPath,
+    e: SafetyError,
+) -> Stop {
+    let root = ctx.replica.path();
+    if ctx.replica.rename(aside, from).is_ok() {
+        return safety_stop(e, root);
+    }
+    let e = match e {
+        SafetyError::Io(e) => e,
+        e => io::Error::other(e.to_string()),
+    };
+    replica_gone_or(
+        Stop::Fail(FailReason::Io {
+            detail: stranded_detail(&e, aside),
+        }),
+        root,
+    )
 }
 
 fn delete_file(ctx: &ExecContext, rel: &RelPath, trash: &mut TrashWriter) -> Result<(), Stop> {
@@ -1781,29 +1852,7 @@ fn delete_file(ctx: &ExecContext, rel: &RelPath, trash: &mut TrashWriter) -> Res
 }
 
 fn remove_dir(ctx: &ExecContext, rel: &RelPath) -> Result<(), Stop> {
-    // By exact name: on a source that ignores capital letters, `foo` would
-    // otherwise "exist" while only `Foo` does.
-    // The listing only when the name resolves at all, which is rare.
-    match fs::symlink_metadata(rel.to_path(ctx.source_root)) {
-        Ok(_) => {
-            let parent = rel
-                .parent()
-                .expect("never the root")
-                .to_path(ctx.source_root);
-            for e in fs::read_dir(&parent).map_err(|e| source_stop(&e, ctx))? {
-                let e = e.map_err(|e| source_stop(&e, ctx))?;
-                if e.file_name().to_str() == Some(rel.name()) {
-                    return Err(Stop::Skip(SkipReason::BackOnSource));
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !ctx.source_root.is_dir() {
-                return Err(Stop::Fatal(StopReason::SourceDisconnected));
-            }
-        }
-        Err(e) => return Err(source_stop(&e, ctx)),
-    }
+    check_dir_gone_from_source(ctx, rel)?;
     match ctx.replica.remove_dir(rel) {
         Ok(()) => Ok(()),
         Err(SafetyError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(replica_gone_or(
@@ -1815,6 +1864,36 @@ fn remove_dir(ctx: &ExecContext, rel: &RelPath) -> Result<(), Stop> {
         }
         Err(e) => Err(safety_stop(e, ctx.replica.path())),
     }
+}
+
+/// Skips a folder removal when the folder is back on the source.
+fn check_dir_gone_from_source(ctx: &ExecContext, rel: &RelPath) -> Result<(), Stop> {
+    // By exact name: on a source that ignores capital letters, `foo` would
+    // otherwise "exist" while only `Foo` does.
+    // The listing only when the name resolves at all, which is rare.
+    match fs::symlink_metadata(rel.to_path(ctx.source_root)) {
+        Ok(_) => source_lists_name(ctx, rel),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && ctx.source_root.is_dir() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(Stop::Fatal(StopReason::SourceDisconnected))
+        }
+        Err(e) => Err(source_stop(&e, ctx)),
+    }
+}
+
+/// `BackOnSource` when the source's folder listing holds `rel`'s exact name.
+fn source_lists_name(ctx: &ExecContext, rel: &RelPath) -> Result<(), Stop> {
+    let parent = rel
+        .parent()
+        .expect("never the root")
+        .to_path(ctx.source_root);
+    for e in fs::read_dir(&parent).map_err(|e| source_stop(&e, ctx))? {
+        let e = e.map_err(|e| source_stop(&e, ctx))?;
+        if e.file_name().to_str() == Some(rel.name()) {
+            return Err(Stop::Skip(SkipReason::BackOnSource));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3112,6 +3191,83 @@ mod apply_tests {
         assert!(report.stopped.is_none(), "{:?}", report.stopped);
         assert!(!locked.join("a.txt").exists());
         assert_eq!(fs::read(f.rep.join("open/b.txt")).unwrap(), b"b");
+    }
+
+    fn only_outcome(f: &super::tests::Fixture, plan: &Plan) -> Outcome {
+        let report = run_with(
+            f,
+            plan,
+            &plan.actionable_ids(),
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert_eq!(report.results.len(), 1, "{:?}", report.results);
+        report.results[0].outcome.clone()
+    }
+
+    #[test]
+    fn move_skips_when_the_destination_left_the_source() {
+        let f = fixture();
+        write_file(&f.src, "b/x.txt", b"x", T0);
+        write_file(&f.rep, "a/x.txt", b"x", T0);
+        let plan = file_move("a/x.txt", "b/x.txt");
+        fs::remove_file(f.src.join("b/x.txt")).unwrap();
+        assert_eq!(
+            only_outcome(&f, &plan),
+            Outcome::Skipped(SkipReason::ChangedSincePreview)
+        );
+        assert!(f.rep.join("a/x.txt").exists());
+    }
+
+    #[test]
+    fn move_skips_when_the_source_file_changed_size() {
+        let f = fixture();
+        write_file(&f.src, "b/x.txt", b"x", T0);
+        write_file(&f.rep, "a/x.txt", b"x", T0);
+        let plan = file_move("a/x.txt", "b/x.txt");
+        write_file(&f.src, "b/x.txt", b"longer now", T0);
+        assert_eq!(
+            only_outcome(&f, &plan),
+            Outcome::Skipped(SkipReason::ChangedSincePreview)
+        );
+        assert!(f.rep.join("a/x.txt").exists());
+        assert!(!f.rep.join("b/x.txt").exists());
+    }
+
+    #[test]
+    fn folder_move_skips_when_the_destination_became_a_file() {
+        let f = fixture();
+        write_file(&f.src, "new/a.txt", b"a", T0);
+        write_file(&f.rep, "old/a.txt", b"a", T0);
+        let plan = crate::plan::build_plan(
+            vec![Change::Move {
+                from: rel("old"),
+                to: rel("new"),
+                kind: MoveKind::Dir { files: 1, bytes: 1 },
+            }],
+            crate::model::CaseMode::Sensitive,
+        )
+        .unwrap();
+        fs::remove_dir_all(f.src.join("new")).unwrap();
+        write_file(&f.src, "new", b"now a file", T0);
+        assert_eq!(
+            only_outcome(&f, &plan),
+            Outcome::Skipped(SkipReason::ChangedSincePreview)
+        );
+        assert!(f.rep.join("old/a.txt").exists());
+        assert!(!f.rep.join("new").exists());
+    }
+
+    #[test]
+    fn rmdir_of_a_folder_gone_from_the_replica_is_skipped_as_already_gone() {
+        let f = fixture();
+        fs::create_dir_all(f.rep.join("gone")).unwrap();
+        let plan = plan_for(&f.src, &f.rep);
+        fs::remove_dir(f.rep.join("gone")).unwrap();
+        assert_eq!(
+            only_outcome(&f, &plan),
+            Outcome::Skipped(SkipReason::AlreadyGone)
+        );
     }
 }
 
