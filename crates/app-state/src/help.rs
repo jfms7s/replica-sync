@@ -334,26 +334,33 @@ fn stamp_order(text: &str) -> Option<(chrono::NaiveDateTime, u32)> {
         .map(|t| (t, n))
 }
 
-/// Copies the [`BUNDLE_LOGS`] newest run logs (by the stamp in their names)
-/// into `to`. Entries of `logs/` that are not regular files are noted.
-fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>, create: Create) -> io::Result<()> {
+/// Opens `logs/`, or notes why it is skipped and returns `None`.
+fn open_logs_dir(logs: &Path, notes: &mut Vec<String>) -> Option<fs::ReadDir> {
     // A linked logs folder could lead anywhere: not followed.
     if fs::symlink_metadata(logs).is_ok_and(|md| !md.file_type().is_dir()) {
         notes.push("skipped logs: not a regular folder".into());
-        return Ok(());
+        return None;
     }
-    let entries = match fs::read_dir(logs) {
-        Ok(e) => e,
+    match fs::read_dir(logs) {
+        Ok(e) => Some(e),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             notes.push("logs: none".into());
-            return Ok(());
+            None
         }
         Err(e) => {
             notes.push(format!("skipped logs: could not be read ({})", e.kind()));
-            return Ok(());
+            None
         }
-    };
-    let mut found: Vec<(chrono::NaiveDateTime, u32, OsString)> = Vec::new();
+    }
+}
+
+/// The run logs among `entries` with their order key; any other entry that
+/// is not a regular file is noted.
+fn collect_logs(
+    entries: fs::ReadDir,
+    notes: &mut Vec<String>,
+) -> Vec<(chrono::NaiveDateTime, u32, OsString)> {
+    let mut found = Vec::new();
     for e in entries.flatten() {
         let name = e.file_name();
         let shown = name.to_string_lossy().into_owned();
@@ -366,6 +373,16 @@ fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>, create: Create) ->
             _ => notes.push(format!("skipped logs/{shown}: not a regular file")),
         }
     }
+    found
+}
+
+/// Copies the [`BUNDLE_LOGS`] newest run logs (by the stamp in their names)
+/// into `to`. Entries of `logs/` that are not regular files are noted.
+fn copy_logs(logs: &Path, to: &Path, notes: &mut Vec<String>, create: Create) -> io::Result<()> {
+    let Some(entries) = open_logs_dir(logs, notes) else {
+        return Ok(());
+    };
+    let mut found = collect_logs(entries, notes);
     found.sort_by(|a, b| b.cmp(a));
     found.truncate(BUNDLE_LOGS);
     if found.is_empty() {

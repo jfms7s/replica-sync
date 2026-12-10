@@ -30,6 +30,32 @@ pub struct Counts {
     pub skipped: u32,
 }
 
+impl Tick {
+    /// The box state for `actionable` changes of which `selected` are chosen.
+    fn of(actionable: usize, selected: usize) -> Tick {
+        match (actionable, selected) {
+            (0, _) => Tick::None,
+            (_, 0) => Tick::Off,
+            (a, s) if a == s => Tick::On,
+            _ => Tick::Mixed,
+        }
+    }
+}
+
+impl Counts {
+    /// Counts `change` under its kind.
+    fn record(&mut self, change: &Change) {
+        match change {
+            Change::Create { .. } => self.create += 1,
+            Change::Update { .. } => self.update += 1,
+            Change::Delete { .. } => self.delete += 1,
+            Change::Move { .. } => self.moves += 1,
+            Change::MkDir { .. } | Change::RmDir { .. } => self.folders += 1,
+            Change::Skipped { .. } => self.skipped += 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RowChange {
@@ -218,14 +244,7 @@ impl PlanTree {
         let mut changes = Vec::new();
         for r in &self.rows[lo..hi] {
             let p = &plan.changes[r.idx];
-            match &p.change {
-                Change::Create { .. } => counts.create += 1,
-                Change::Update { .. } => counts.update += 1,
-                Change::Delete { .. } => counts.delete += 1,
-                Change::Move { .. } => counts.moves += 1,
-                Change::MkDir { .. } | Change::RmDir { .. } => counts.folders += 1,
-                Change::Skipped { .. } => counts.skipped += 1,
-            }
+            counts.record(&p.change);
             bytes += p.change.bytes_to_copy();
             if Self::actionable(plan, r.idx) {
                 actionable += 1;
@@ -240,12 +259,7 @@ impl PlanTree {
                 is_folder = true;
             }
         }
-        let tick = match (actionable, selected) {
-            (0, _) => Tick::None,
-            (_, 0) => Tick::Off,
-            (a, s) if a == s => Tick::On,
-            _ => Tick::Mixed,
-        };
+        let tick = Tick::of(actionable, selected);
         NodeView {
             name,
             path: path.clone(),

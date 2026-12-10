@@ -162,3 +162,13 @@ fn gen_tree_errors_name_the_path() {
         "{err}"
     );
 }
+
+#[test]
+fn volume_of_a_missing_folder_fails_naming_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let out = cli(&[&"volume", &missing]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("reading the drive of"), "{stderr}");
+}

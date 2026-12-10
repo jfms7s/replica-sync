@@ -56,6 +56,73 @@ fn wait_for_close_decision(window: &tauri::Window) -> Option<bool> {
     None
 }
 
+/// Opens the session and registers [`AppState`]; a session that cannot be
+/// opened is kept as `open_error` for the startup screen.
+fn manage_app_state(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = app.path().app_data_dir()?;
+    let (session, open_error) = match Session::open(AppPaths::new(data_dir.clone())) {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(e)),
+    };
+    app.manage(AppState {
+        session: Mutex::new(session),
+        open_error,
+        data_dir,
+        volumes: volume::system(),
+    });
+    Ok(())
+}
+
+/// The close guard: lets a close through unless a sync is running.
+fn guard_close(window: &tauri::Window, event: &WindowEvent) {
+    let WindowEvent::CloseRequested { api, .. } = event else {
+        return;
+    };
+    let state = window.state::<AppState>();
+    // Don't wait for the session lock here: a slow restore or trash
+    // listing can hold it for a long time. (Other commands still
+    // take it on the main thread; see review-preview-commands-on-main-thread.)
+    let applying = match state.session.try_lock() {
+        Ok(guard) => Some(keep_open_for_apply(guard.as_ref())),
+        Err(TryLockError::Poisoned(e)) => Some(keep_open_for_apply(e.into_inner().as_ref())),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    match applying {
+        Some(false) => {}
+        Some(true) => {
+            api.prevent_close();
+            let _ = window.emit("close-requested", ());
+        }
+        None => {
+            api.prevent_close();
+            decide_close_later(window);
+        }
+    }
+}
+
+/// Decides once the lock is free, off the event loop; `close` then asks again
+/// through the close guard. One waiter at a time; if the lock stays busy past
+/// the deadline the window stays open and a later click tries again.
+fn decide_close_later(window: &tauri::Window) {
+    if CLOSE_WAITER.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let window = window.clone();
+    std::thread::spawn(move || {
+        let decided = wait_for_close_decision(&window);
+        CLOSE_WAITER.store(false, Ordering::Release);
+        match decided {
+            Some(true) => {
+                let _ = window.emit("close-requested", ());
+            }
+            Some(false) => {
+                let _ = window.close();
+            }
+            None => {}
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -71,67 +138,8 @@ pub fn run() {
         // Self-update from GitHub Releases (minisign key in tauri.conf.json), then restart.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
-            let (session, open_error) = match Session::open(AppPaths::new(data_dir.clone())) {
-                Ok(s) => (Some(s), None),
-                Err(e) => (None, Some(e)),
-            };
-            app.manage(AppState {
-                session: Mutex::new(session),
-                open_error,
-                data_dir,
-                volumes: volume::system(),
-            });
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                // Don't wait for the session lock here: a slow restore or trash
-                // listing can hold it for a long time. (Other commands still
-                // take it on the main thread; see review-preview-commands-on-main-thread.)
-                let applying = match state.session.try_lock() {
-                    Ok(guard) => Some(keep_open_for_apply(guard.as_ref())),
-                    Err(TryLockError::Poisoned(e)) => {
-                        Some(keep_open_for_apply(e.into_inner().as_ref()))
-                    }
-                    Err(TryLockError::WouldBlock) => None,
-                };
-                match applying {
-                    Some(false) => {}
-                    Some(true) => {
-                        api.prevent_close();
-                        let _ = window.emit("close-requested", ());
-                    }
-                    None => {
-                        // Decide once the lock is free, off the event loop;
-                        // `close` then asks again through this handler. One
-                        // waiter at a time; if the lock stays busy past the
-                        // deadline the window stays open and a later click
-                        // tries again.
-                        api.prevent_close();
-                        if CLOSE_WAITER.swap(true, Ordering::AcqRel) {
-                            return;
-                        }
-                        let window = window.clone();
-                        std::thread::spawn(move || {
-                            let decided = wait_for_close_decision(&window);
-                            CLOSE_WAITER.store(false, Ordering::Release);
-                            match decided {
-                                Some(true) => {
-                                    let _ = window.emit("close-requested", ());
-                                }
-                                Some(false) => {
-                                    let _ = window.close();
-                                }
-                                None => {}
-                            }
-                        });
-                    }
-                }
-            }
-        })
+        .setup(manage_app_state)
+        .on_window_event(guard_close)
         .invoke_handler(tauri::generate_handler![
             commands::startup_status,
             commands::is_busy,
