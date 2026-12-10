@@ -1,7 +1,5 @@
 //! Fake drives for session tests: each "drive" is a temp folder with a fixed id.
 
-#![allow(dead_code)]
-
 use replica_sync_core::volume::{VolumeInfo, Volumes};
 use std::cell::RefCell;
 use std::fs;

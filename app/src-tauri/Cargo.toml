@@ -10,6 +10,12 @@ license.workspace = true
 name = "replica_sync_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# cargo-machete only greps the source, so it misses two used crates:
+# - `replica-sync-app-state` is imported as `app_state` (its `[lib] name`);
+# - `serde_json` is referenced only by the code `tauri::generate_context!()` expands to.
+[package.metadata.cargo-machete]
+ignored = ["replica-sync-app-state", "serde_json"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
