@@ -1,8 +1,8 @@
 // app/src/screens/PairEditor.test.tsx
-import { render, screen, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider } from '../i18n';
+import type { Lang } from '../i18n';
+import { renderIn, screen, userEvent, within } from '../test/utils';
 
 vi.mock('../api', () => ({
   api: { savePair: vi.fn(), deletePair: vi.fn(), builtinRules: vi.fn(), getSettings: vi.fn(), addReplica: vi.fn(), relinkReplica: vi.fn(), removeReplica: vi.fn() },
@@ -11,12 +11,25 @@ vi.mock('../api', () => ({
 import { api, pickFolder } from '../api';
 import PairEditor from './PairEditor';
 
+/** Renders the PairEditor screen with test defaults; `props` override them. */
+const show = (props: Partial<ComponentProps<typeof PairEditor>> = {}, lang?: Lang) =>
+  renderIn(<PairEditor pair={null} navigate={vi.fn()} {...props} />, lang);
+
 // What save_pair answers with: the pair as stored.
 const SAVED = {
   id: 'p1', name: 'Photos', source: { volume_id: 'a', rel_path: 'Photos', label: 'Internal' },
   replicas: [{ side: { volume_id: 'b', rel_path: 'Backup', label: 'USB' }, last_sync: null, last_scan_files: null }],
   user_rules: [], trash_days: 30,
 } as never;
+
+/** Names a new pair "Photos" and browses for its two folders; the Browse buttons, for choosing again. */
+const fillNewPair = async () => {
+  await userEvent.type(screen.getByLabelText('Name'), 'Photos');
+  const browse = screen.getAllByRole('button', { name: 'Browse…' });
+  await userEvent.click(browse[0]);
+  await userEvent.click(browse[1]);
+  return browse;
+};
 
 describe('PairEditor', () => {
   beforeEach(() => {
@@ -31,11 +44,8 @@ describe('PairEditor', () => {
       .mockRejectedValueOnce({ code: 'pair.sameVolume', params: {} })
       .mockResolvedValueOnce(SAVED);
     const navigate = vi.fn();
-    render(<I18nProvider lang="en"><PairEditor pair={null} navigate={navigate} /></I18nProvider>);
-    await userEvent.type(screen.getByLabelText('Name'), 'Photos');
-    const browse = screen.getAllByRole('button', { name: 'Browse…' });
-    await userEvent.click(browse[0]);
-    await userEvent.click(browse[1]);
+    show({ navigate });
+    await fillNewPair();
     expect(pickFolder).toHaveBeenNthCalledWith(1, 'Folder to back up (source)');
     expect(pickFolder).toHaveBeenNthCalledWith(2, 'Backup folder');
     expect(await screen.findByDisplayValue('21')).toBeInTheDocument(); // default trash age from settings
@@ -51,11 +61,8 @@ describe('PairEditor', () => {
 
   it('never sends a trash age of 0 or an empty one', async () => {
     vi.mocked(pickFolder).mockResolvedValueOnce('/a').mockResolvedValueOnce('/b');
-    render(<I18nProvider lang="en"><PairEditor pair={null} navigate={vi.fn()} /></I18nProvider>);
-    await userEvent.type(screen.getByLabelText('Name'), 'Photos');
-    const browse = screen.getAllByRole('button', { name: 'Browse…' });
-    await userEvent.click(browse[0]);
-    await userEvent.click(browse[1]);
+    show();
+    await fillNewPair();
     const days = await screen.findByDisplayValue('21');
     await userEvent.clear(days);
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
@@ -73,11 +80,8 @@ describe('PairEditor', () => {
   it('forgets the same-drive answer when a folder changes', async () => {
     vi.mocked(pickFolder).mockResolvedValueOnce('/a').mockResolvedValueOnce('/b').mockResolvedValueOnce('/c');
     vi.mocked(api.savePair).mockRejectedValueOnce({ code: 'pair.sameVolume', params: {} }).mockResolvedValue(SAVED);
-    render(<I18nProvider lang="en"><PairEditor pair={null} navigate={vi.fn()} /></I18nProvider>);
-    await userEvent.type(screen.getByLabelText('Name'), 'Photos');
-    const browse = screen.getAllByRole('button', { name: 'Browse…' });
-    await userEvent.click(browse[0]);
-    await userEvent.click(browse[1]);
+    show();
+    const browse = await fillNewPair();
     await userEvent.click(screen.getByRole('button', { name: 'Save' }));
     await userEvent.click(await screen.findByLabelText(/same drive/));
     await userEvent.click(browse[1]);
@@ -87,7 +91,7 @@ describe('PairEditor', () => {
 
   it('shows a folder-picker failure', async () => {
     vi.mocked(pickFolder).mockRejectedValue({ code: 'io', params: { detail: 'no dialog' } });
-    render(<I18nProvider lang="en"><PairEditor pair={null} navigate={vi.fn()} /></I18nProvider>);
+    show();
     await userEvent.click(screen.getAllByRole('button', { name: 'Browse…' })[0]);
     expect(await screen.findByRole('alert')).toHaveTextContent('no dialog');
   });
@@ -95,7 +99,7 @@ describe('PairEditor', () => {
   it('says when the default trash age could not be read', async () => {
     vi.mocked(api.getSettings).mockRejectedValue({ code: 'io', params: { detail: 'x' } });
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    render(<I18nProvider lang="en"><PairEditor pair={null} navigate={vi.fn()} /></I18nProvider>);
+    show();
     expect(await screen.findByText(/default could not be read/)).toBeInTheDocument();
   });
 
@@ -112,7 +116,7 @@ describe('PairEditor', () => {
   it('deletes a pair only after confirming', async () => {
     vi.mocked(api.deletePair).mockResolvedValue(undefined as never);
     const navigate = vi.fn();
-    render(<I18nProvider lang="en"><PairEditor pair={existing} navigate={navigate} /></I18nProvider>);
+    show({ pair: existing, navigate });
     await userEvent.click(screen.getByRole('button', { name: 'Delete pair' }));
     expect(api.deletePair).not.toHaveBeenCalled();
     const dialog = screen.getByRole('dialog', { name: 'Delete pair' });
@@ -124,7 +128,7 @@ describe('PairEditor', () => {
 
   it('editing without changing folders sends both as null', async () => {
     vi.mocked(api.savePair).mockResolvedValue(SAVED);
-    render(<I18nProvider lang="en"><PairEditor pair={existing} navigate={vi.fn()} /></I18nProvider>);
+    show({ pair: existing });
     const name = screen.getByLabelText('Name');
     await userEvent.clear(name);
     await userEvent.type(name, 'Pictures');
@@ -146,7 +150,7 @@ describe('PairEditor', () => {
       vi.mocked(api.savePair).mockResolvedValue(savedPair(['USB']) as never);
       vi.mocked(api.addReplica).mockResolvedValue(savedPair(['USB', 'RELATIVE']) as never);
       const navigate = vi.fn();
-      render(<I18nProvider lang="en"><PairEditor pair={existing} navigate={navigate} /></I18nProvider>);
+      show({ pair: existing, navigate });
       expect(screen.getByText(/not theft, fire or ransomware/)).toBeInTheDocument();
       await userEvent.click(screen.getByRole('button', { name: 'Add a second backup disk' }));
       expect(screen.getByText('Disk A: backup folder')).toBeInTheDocument();
@@ -161,7 +165,7 @@ describe('PairEditor', () => {
 
     it('without choosing a folder for the second disk, adds nothing', async () => {
       vi.mocked(api.savePair).mockResolvedValue(savedPair(['USB']) as never);
-      render(<I18nProvider lang="en"><PairEditor pair={existing} navigate={vi.fn()} /></I18nProvider>);
+      show({ pair: existing });
       await userEvent.click(screen.getByRole('button', { name: 'Add a second backup disk' }));
       await userEvent.click(screen.getByRole('button', { name: 'Save' }));
       await vi.waitFor(() => expect(api.savePair).toHaveBeenCalled());
@@ -172,7 +176,7 @@ describe('PairEditor', () => {
       vi.mocked(pickFolder).mockResolvedValue('/media/relative/New');
       vi.mocked(api.savePair).mockResolvedValue(twoDisks.pair as never);
       vi.mocked(api.relinkReplica).mockResolvedValue(twoDisks.pair as never);
-      render(<I18nProvider lang="en"><PairEditor pair={twoDisks} navigate={vi.fn()} /></I18nProvider>);
+      show({ pair: twoDisks });
       expect(screen.getByText('Current: HOME › Backup')).toBeInTheDocument();
       expect(screen.getByText('Current: RELATIVE › Backup')).toBeInTheDocument();
       const field = screen.getByText('Disk B: backup folder').closest('.panel') as HTMLElement;
@@ -189,11 +193,8 @@ describe('PairEditor', () => {
       vi.mocked(api.addReplica)
         .mockRejectedValueOnce({ code: 'drive.notConnected', params: { side: 'replica', label: 'RELATIVE' } })
         .mockResolvedValueOnce(savedPair(['USB', 'RELATIVE']) as never);
-      render(<I18nProvider lang="en"><PairEditor pair={null} navigate={vi.fn()} /></I18nProvider>);
-      await userEvent.type(screen.getByLabelText('Name'), 'Photos');
-      const browse = screen.getAllByRole('button', { name: 'Browse…' });
-      await userEvent.click(browse[0]);
-      await userEvent.click(browse[1]);
+      show();
+      await fillNewPair();
       await userEvent.click(screen.getByRole('button', { name: 'Add a second backup disk' }));
       const field = screen.getByText('Disk B: backup folder').closest('.panel') as HTMLElement;
       await userEvent.click(within(field).getByRole('button', { name: 'Browse…' }));
@@ -207,7 +208,7 @@ describe('PairEditor', () => {
 
     it('removes a disk only after confirming', async () => {
       vi.mocked(api.removeReplica).mockResolvedValue(savedPair(['RELATIVE']) as never);
-      render(<I18nProvider lang="en"><PairEditor pair={twoDisks} navigate={vi.fn()} /></I18nProvider>);
+      show({ pair: twoDisks });
       await userEvent.click(screen.getByRole('button', { name: 'Remove Disk A' }));
       expect(api.removeReplica).not.toHaveBeenCalled();
       const dialog = screen.getByRole('dialog', { name: 'Remove Disk A' });
@@ -222,7 +223,7 @@ describe('PairEditor', () => {
       vi.mocked(pickFolder).mockResolvedValue('/media/stale');
       vi.mocked(api.removeReplica).mockResolvedValue(savedPair(['RELATIVE']) as never);
       vi.mocked(api.savePair).mockResolvedValue(savedPair(['RELATIVE']) as never);
-      render(<I18nProvider lang="en"><PairEditor pair={twoDisks} navigate={vi.fn()} /></I18nProvider>);
+      show({ pair: twoDisks });
       const fieldA = screen.getByText('Disk A: backup folder').closest('.panel') as HTMLElement;
       await userEvent.click(within(fieldA).getByRole('button', { name: 'Change…' }));
       await userEvent.click(screen.getByRole('button', { name: 'Remove Disk A' }));
@@ -234,7 +235,7 @@ describe('PairEditor', () => {
     });
 
     it('offers no removal while the pair has one disk', () => {
-      render(<I18nProvider lang="en"><PairEditor pair={existing} navigate={vi.fn()} /></I18nProvider>);
+      show({ pair: existing });
       expect(screen.queryByRole('button', { name: /Remove Disk/ })).not.toBeInTheDocument();
     });
   });

@@ -4,30 +4,21 @@
 // other cases build minisign files with a key made in the test (`minisignKey` below).
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { copyOfGoodRelease, fixtures, here, pubkey } from './release-fixtures.mjs';
 import { keyId, releaseAssetUrl, verifyRelease } from './verify-release.mjs';
 
-// Paths, not URLs: under jsdom `URL` is jsdom's, which node:fs does not take.
-const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, 'verify-release.mjs');
-const fixtures = join(here, 'fixtures', 'release');
-const pubkey = readFileSync(join(fixtures, 'pubkey.txt'), 'utf8');
 const exeSig = 'replica-sync_1.2.3_x64-setup.exe.sig';
 // The repo the fixture latest.json files name in their urls.
 const repo = 'example/replica-sync';
 
 let dir;
 /** A copy of the good release, with `replace` (asset name → fixture file) laid over it. */
-const release = (replace = {}) => {
-  dir = mkdtempSync(join(tmpdir(), 'verify-release-'));
-  cpSync(join(fixtures, 'good'), dir, { recursive: true });
-  for (const [name, from] of Object.entries(replace)) cpSync(join(fixtures, from), join(dir, name));
-  return dir;
-};
+const release = (replace = {}) => (dir = copyOfGoodRelease('verify-release-', replace));
 afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
 
 describe('verify-release', () => {

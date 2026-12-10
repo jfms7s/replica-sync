@@ -1,13 +1,12 @@
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider, type Lang } from '../i18n';
+import type { Lang } from '../i18n';
+import { renderIn, screen, userEvent } from '../test/utils';
 
 vi.mock('../api', () => ({ api: { helpBundle: vi.fn() } }));
 import { api } from '../api';
 import GetHelp from './GetHelp';
 
-const show = (lang: Lang = 'en') => render(<I18nProvider lang={lang}><GetHelp /></I18nProvider>);
+const show = (lang: Lang = 'en') => renderIn(<GetHelp />, lang);
 
 describe('GetHelp', () => {
   beforeEach(() => { vi.clearAllMocks(); });

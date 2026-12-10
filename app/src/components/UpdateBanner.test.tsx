@@ -1,7 +1,6 @@
-import { act, render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider, type Lang } from '../i18n';
+import type { Lang } from '../i18n';
+import { act, renderIn, screen, userEvent } from '../test/utils';
 
 vi.mock('../api', () => ({ api: { isBusy: vi.fn() } }));
 import { api } from '../api';
@@ -10,7 +9,7 @@ import UpdateBanner from './UpdateBanner';
 
 const offer = (install: UpdateOffer['install'] = vi.fn().mockResolvedValue(undefined)): UpdateOffer => ({ version: '0.9.0', install });
 const show = (o: UpdateOffer, onLater = vi.fn(), lang: Lang = 'en') =>
-  render(<I18nProvider lang={lang}><UpdateBanner offer={o} onLater={onLater} /></I18nProvider>);
+  renderIn(<UpdateBanner offer={o} onLater={onLater} />, lang);
 /** Waits until Rust has answered the busy check and React has re-rendered with the answer. */
 const answered = async () => {
   await vi.waitFor(() => expect(api.isBusy).toHaveBeenCalled());
