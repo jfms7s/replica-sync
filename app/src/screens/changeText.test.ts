@@ -40,3 +40,49 @@ describe('changeDetail for an update', () => {
     expect(text).toMatch(/^a origem é mais recente: .*2026.* → .*2026.*, 88,0 KB → 91,0 KB$/);
   });
 });
+
+describe('changeDetail for the other change types', () => {
+  it('has nothing to add for creates and folder changes', () => {
+    expect(detail('en', { type: 'create', path: 'a', size: 1, mtime_ns: 0 })).toBe('');
+    expect(detail('en', { type: 'mkDir', path: 'a' })).toBe('');
+    expect(detail('en', { type: 'rmDir', path: 'a' })).toBe('');
+  });
+
+  it('says a deleted file is not on the source, in both languages', () => {
+    const c: Change = { type: 'delete', path: 'a', size: 1, mtime_ns: 0 };
+    expect(detail('en', c)).toBe('not on source');
+    expect(detail('pt-PT', c)).toBe('não existe na origem');
+  });
+
+  it('explains a skipped change with the reason text', () => {
+    expect(detail('en', { type: 'skipped', path: 'a', reason: { code: 'link' } })).toBe('link (not followed)');
+    expect(detail('pt-PT', { type: 'skipped', path: 'a', reason: { code: 'link' } })).toBe('atalho (não seguido)');
+    expect(detail('en', { type: 'skipped', path: 'a', reason: { code: 'unreadable', side: 'source', detail: 'boom' } })).toBe(
+      "couldn't read it: boom",
+    );
+  });
+});
+
+describe('changeDetail for a move', () => {
+  const file = { kind: 'file', size: 1, mtime_ns: 0 } as const;
+  const dir = { kind: 'dir', files: 3, bytes: 10 } as const;
+
+  it('calls a move that only changes the case a rename', () => {
+    expect(detail('en', { type: 'move', from: 'Old/Trip', to: 'old/trip', kind: file })).toBe('renamed from Old/Trip');
+    expect(detail('pt-PT', { type: 'move', from: 'Old/Trip', to: 'old/trip', kind: dir })).toBe('renomeado de Old/Trip');
+  });
+
+  it('names the old place of a moved file', () => {
+    expect(detail('en', { type: 'move', from: 'Old/a', to: 'New/a', kind: file })).toBe('moved from Old/a');
+    expect(detail('pt-PT', { type: 'move', from: 'Old/a', to: 'New/a', kind: file })).toBe('movido de Old/a');
+  });
+
+  it('adds the file count for a moved folder', () => {
+    expect(detail('en', { type: 'move', from: 'Old', to: 'New', kind: dir })).toBe('moved from Old (3 files)');
+    expect(detail('pt-PT', { type: 'move', from: 'Old', to: 'New', kind: dir })).toBe('movido de Old (3 ficheiros)');
+  });
+
+  it('treats a case-only folder move as a plain move when the names differ', () => {
+    expect(detail('en', { type: 'move', from: 'Old', to: 'New', kind: { kind: 'dirCaseOnly' } })).toBe('moved from Old');
+  });
+});
