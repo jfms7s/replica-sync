@@ -165,6 +165,98 @@ fn gen_tree(dir: &Path, files: u64, large: u32) -> Result<()> {
     Ok(())
 }
 
+fn cmd_plan(source: &Path, replica: &Path, skip: &[String], summary: bool) -> Result<ExitCode> {
+    let p = prepared(source, replica, skip)?;
+    if !summary {
+        print!("{}", render_plan(&p.plan, &p.plan.actionable_ids()));
+    }
+    print_summary(&p);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_apply(
+    source: &Path,
+    replica: &Path,
+    skip: &[String],
+    yes: bool,
+    force: bool,
+) -> Result<ExitCode> {
+    let p = prepared(source, replica, skip)?;
+    if !yes {
+        print!("{}", render_plan(&p.plan, &p.plan.actionable_ids()));
+        eprintln!("nothing applied: pass --yes to apply these changes");
+        return Ok(ExitCode::from(2));
+    }
+    let why = refusals(&p, replica);
+    if !why.is_empty() && !force {
+        for w in &why {
+            eprintln!("{w}");
+        }
+        eprintln!("nothing applied: pass --force to apply anyway");
+        return Ok(ExitCode::from(3));
+    }
+    run_apply(&p, source, replica)
+}
+
+/// Executes every actionable change of `p` and prints the run report.
+/// Exit code 1 when anything failed or the run stopped early.
+fn run_apply(p: &Prepared, source: &Path, replica: &Path) -> Result<ExitCode> {
+    let approved = p.plan.actionable_ids();
+    let replica_root = ReplicaRoot::new(replica)
+        .with_context(|| format!("opening replica {}", replica.display()))?;
+    let control = Control::default();
+    let ctx = ExecContext {
+        source_root: source,
+        replica: &replica_root,
+        control: &control,
+        trash_stamp: trash::new_run_stamp(),
+        drive_check: None,
+    };
+    let report = execute(&p.plan, &approved, &ctx, &mut |_| {});
+    print!("{}", render_run("cli", p, &approved, &report));
+    if report.failed() > 0 || report.stopped.is_some() {
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_volume(path: &Path) -> Result<ExitCode> {
+    use replica_sync_core::volume::Volumes;
+    let v = volume::system()
+        .volume_of(path)
+        .with_context(|| format!("reading the drive of {}", path.display()))?;
+    println!(
+        "id: {}\nmount root: {}\nlabel: {}",
+        v.id,
+        v.mount_root.display(),
+        v.label
+    );
+    #[cfg(windows)]
+    println!(
+        "method: {}",
+        volume::windows::id_method(path)
+            .with_context(|| format!("reading the drive id of {}", path.display()))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_gen_tree(dir: &Path, files: u64, large: u32) -> Result<ExitCode> {
+    if !dir_is_empty(dir)? {
+        bail!("{} is not empty", dir.display());
+    }
+    gen_tree(dir, files, large)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// True when `dir` does not exist or has no entries.
+fn dir_is_empty(dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(true);
+    }
+    let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    Ok(entries.next().is_none())
+}
+
 fn main() -> Result<ExitCode> {
     match Cli::parse().cmd {
         Cmd::Plan {
@@ -172,80 +264,15 @@ fn main() -> Result<ExitCode> {
             replica,
             skip,
             summary,
-        } => {
-            let p = prepared(&source, &replica, &skip)?;
-            if !summary {
-                print!("{}", render_plan(&p.plan, &p.plan.actionable_ids()));
-            }
-            print_summary(&p);
-        }
+        } => cmd_plan(&source, &replica, &skip, summary),
         Cmd::Apply {
             source,
             replica,
             skip,
             yes,
             force,
-        } => {
-            let p = prepared(&source, &replica, &skip)?;
-            if !yes {
-                print!("{}", render_plan(&p.plan, &p.plan.actionable_ids()));
-                eprintln!("nothing applied: pass --yes to apply these changes");
-                return Ok(ExitCode::from(2));
-            }
-            let why = refusals(&p, &replica);
-            if !why.is_empty() && !force {
-                for w in &why {
-                    eprintln!("{w}");
-                }
-                eprintln!("nothing applied: pass --force to apply anyway");
-                return Ok(ExitCode::from(3));
-            }
-            let approved = p.plan.actionable_ids();
-            let replica_root = ReplicaRoot::new(&replica)
-                .with_context(|| format!("opening replica {}", replica.display()))?;
-            let control = Control::default();
-            let ctx = ExecContext {
-                source_root: &source,
-                replica: &replica_root,
-                control: &control,
-                trash_stamp: trash::new_run_stamp(),
-                drive_check: None,
-            };
-            let report = execute(&p.plan, &approved, &ctx, &mut |_| {});
-            print!("{}", render_run("cli", &p, &approved, &report));
-            if report.failed() > 0 || report.stopped.is_some() {
-                return Ok(ExitCode::from(1));
-            }
-        }
-        Cmd::Volume { path } => {
-            use replica_sync_core::volume::Volumes;
-            let v = volume::system()
-                .volume_of(&path)
-                .with_context(|| format!("reading the drive of {}", path.display()))?;
-            println!(
-                "id: {}\nmount root: {}\nlabel: {}",
-                v.id,
-                v.mount_root.display(),
-                v.label
-            );
-            #[cfg(windows)]
-            println!(
-                "method: {}",
-                volume::windows::id_method(&path)
-                    .with_context(|| format!("reading the drive id of {}", path.display()))?
-            );
-        }
-        Cmd::GenTree { dir, files, large } => {
-            let not_empty = dir.exists()
-                && fs::read_dir(&dir)
-                    .with_context(|| format!("reading {}", dir.display()))?
-                    .next()
-                    .is_some();
-            if not_empty {
-                bail!("{} is not empty", dir.display());
-            }
-            gen_tree(&dir, files, large)?;
-        }
+        } => cmd_apply(&source, &replica, &skip, yes, force),
+        Cmd::Volume { path } => cmd_volume(&path),
+        Cmd::GenTree { dir, files, large } => cmd_gen_tree(&dir, files, large),
     }
-    Ok(ExitCode::SUCCESS)
 }
