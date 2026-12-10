@@ -1,12 +1,16 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider } from '../i18n';
+import type { Lang } from '../i18n';
+import { act, renderIn, screen, userEvent, waitFor } from '../test-utils';
 import type { ChildrenPage, NodeView } from '../api';
 
 vi.mock('../api', () => ({ api: { treeChildren: vi.fn(), toggle: vi.fn() } }));
 import { api } from '../api';
 import Tree from './Tree';
+
+/** Renders the Tree screen with test defaults; `props` override them. */
+const show = (props: Partial<ComponentProps<typeof Tree>> = {}, lang?: Lang) =>
+  renderIn(<Tree onSummary={vi.fn()} expandRequest={null} {...props} />, lang);
 
 const folder = (name: string, tick: NodeView['tick']): NodeView => ({
   name, path: name, isFolder: true, changes: [], tick, bytesToCopy: 30,
@@ -29,7 +33,7 @@ describe('Tree', () => {
   it('shows folder counts, expands lazily and toggles with the keyboard', async () => {
     vi.mocked(api.toggle).mockResolvedValue({} as never);
     const onSummary = vi.fn();
-    render(<I18nProvider lang="en"><Tree onSummary={onSummary} expandRequest={null} /></I18nProvider>);
+    show({ onSummary });
     const a = await screen.findByRole('treeitem', { name: /a/ });
     expect(a).toHaveTextContent('+2');
     expect(a).toHaveTextContent('−1');
@@ -45,7 +49,7 @@ describe('Tree', () => {
 
   it('marks a partly selected folder as mixed and a skipped-only one as disabled', async () => {
     vi.mocked(api.treeChildren).mockResolvedValue(page([folder('m', 'mixed'), folder('s', 'none')]));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     expect(await screen.findByRole('treeitem', { name: /m/ })).toHaveAttribute('aria-checked', 'mixed');
     expect(screen.getByRole('checkbox', { name: 's' })).toBeDisabled();
   });
@@ -54,7 +58,7 @@ describe('Tree', () => {
     vi.mocked(api.toggle).mockResolvedValue({} as never);
     vi.mocked(api.treeChildren).mockImplementation(async (p) =>
       page(p === '' ? [folder('a', 'on'), folder('b', 'on')] : [file]));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     const a = await screen.findByRole('treeitem', { name: /^a$/ });
     a.focus();
     await userEvent.keyboard('{ArrowRight}');
@@ -78,7 +82,7 @@ describe('Tree', () => {
         : p === 'a' ? [{ ...folder('b', 'on'), path: 'a/b' }]
           : p === 'a/b' ? [c]
             : [{ ...file, name: 'y.txt', path: 'z/y.txt' }]));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a', 'a/b', 'z']} /></I18nProvider>);
+    show({ expandRequest: ['a', 'a/b', 'z'] });
     await screen.findByText('c.txt');
     await screen.findByText('y.txt');
     vi.mocked(api.treeChildren).mockClear();
@@ -93,7 +97,7 @@ describe('Tree', () => {
     const many = Array.from({ length: 5000 }, (_, i): NodeView =>
       ({ ...file, name: `f${i}.txt`, path: `f${i}.txt` }));
     vi.mocked(api.treeChildren).mockResolvedValue(page(many));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     const first = await screen.findByRole('treeitem', { name: 'f0.txt' });
     expect(screen.getAllByRole('treeitem').length).toBeLessThanOrEqual(100);
     expect(screen.queryByRole('treeitem', { name: 'f4999.txt' })).not.toBeInTheDocument();
@@ -109,7 +113,7 @@ describe('Tree', () => {
     const many = Array.from({ length: 500 }, (_, i): NodeView =>
       ({ ...file, name: `f${i}.txt`, path: `f${i}.txt` }));
     vi.mocked(api.treeChildren).mockResolvedValue(page(many));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     await screen.findByRole('treeitem', { name: 'f0.txt' });
     const tree = screen.getByRole('tree');
     act(() => tree.scrollTo({ top: 24 * 300 }));
@@ -120,7 +124,7 @@ describe('Tree', () => {
   it('says how many children of a huge folder are not shown', async () => {
     vi.mocked(api.treeChildren).mockImplementation(async (p) =>
       p === '' ? page([folder('a', 'on')]) : page([file], 2500));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     expect(screen.queryByText(/more not shown/)).not.toBeInTheDocument();
     const a = await screen.findByRole('treeitem', { name: /^a$/ });
     a.focus();
@@ -130,7 +134,7 @@ describe('Tree', () => {
   });
 
   it('keeps a row tabbable after a mouse collapse hides the focused child, and ArrowLeft on a file goes to its folder', async () => {
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     const a = await screen.findByRole('treeitem', { name: /a/ });
     a.focus();
     await userEvent.keyboard('{ArrowRight}');
@@ -152,7 +156,7 @@ describe('Tree', () => {
   it('does not open "Show them" folders past their parent\'s first page, and says how many', async () => {
     vi.mocked(api.treeChildren).mockImplementation(async (p) =>
       page(p === '' ? [folder('a', 'on')] : p === 'a' ? [file] : [], p === 'a' ? 3000 : undefined));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a', 'a/far']} /></I18nProvider>);
+    show({ expandRequest: ['a', 'a/far'] });
     expect(await screen.findByText(/1 folders with deletes are past/)).toBeInTheDocument();
     expect(screen.getByRole('treeitem', { name: 'a' })).toHaveAttribute('aria-expanded', 'true');
   });
@@ -160,7 +164,7 @@ describe('Tree', () => {
   it('ArrowDown and ArrowUp walk across an open folder into the next one', async () => {
     vi.mocked(api.treeChildren).mockImplementation(async (p) =>
       page(p === '' ? [folder('a', 'on'), folder('z', 'on')] : [{ ...file, name: 'x.txt', path: `${p}/x.txt` }]));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     const a = await screen.findByRole('treeitem', { name: 'a' });
     a.focus();
     await userEvent.keyboard('{ArrowRight}');
@@ -174,7 +178,7 @@ describe('Tree', () => {
   });
 
   it('collapses a folder with the mouse', async () => {
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+    show();
     const open = await screen.findByRole('button', { name: /a\// });
     await userEvent.click(open);
     expect(await screen.findByText('x.txt')).toBeInTheDocument();
@@ -186,7 +190,7 @@ describe('Tree', () => {
 
   it('shows a "more" row under a folder with more children than were sent', async () => {
     vi.mocked(api.treeChildren).mockImplementation(async (p) => page(p === '' ? [folder('a', 'on')] : [file], p === '' ? 1 : 2500));
-    render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a']} /></I18nProvider>);
+    show({ expandRequest: ['a'] });
     expect(await screen.findByText(/2,499 more not shown — use the folder's checkbox/)).toBeInTheDocument();
   });
 
@@ -202,7 +206,7 @@ describe('Tree', () => {
 
     it('asks Rust for that folder only in size order and redraws it largest first', async () => {
       serve();
-      render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a', 'b']} /></I18nProvider>);
+      show({ expandRequest: ['a', 'b'] });
       await screen.findByText('small.txt');
       expect(rowNames().filter((n) => n === 'small.txt' || n === 'big.bin')).toEqual(['small.txt', 'big.bin']);
       vi.mocked(api.treeChildren).mockClear();
@@ -218,7 +222,7 @@ describe('Tree', () => {
     it('keeps the folder in size order across a tick and flips back to name order', async () => {
       serve();
       vi.mocked(api.toggle).mockResolvedValue({} as never);
-      render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a']} /></I18nProvider>);
+      show({ expandRequest: ['a'] });
       await screen.findByText('small.txt');
       await userEvent.click(screen.getByRole('button', { name: 'Largest first in a' }));
       await waitFor(() => expect(rowNames()).toContain('big.bin'));
@@ -234,7 +238,7 @@ describe('Tree', () => {
     it('Space on the sort button does not tick the folder', async () => {
       serve();
       vi.mocked(api.toggle).mockResolvedValue({} as never);
-      render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a']} /></I18nProvider>);
+      show({ expandRequest: ['a'] });
       const btn = await screen.findByRole('button', { name: 'Largest first in a' });
       btn.focus();
       await userEvent.keyboard(' ');
@@ -244,7 +248,7 @@ describe('Tree', () => {
 
     it('S on a focused open folder row flips its sort, and does nothing on a closed one or a file', async () => {
       serve();
-      render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={['a']} /></I18nProvider>);
+      show({ expandRequest: ['a'] });
       await screen.findByText('small.txt');
       screen.getByRole('treeitem', { name: 'b' }).focus();
       await userEvent.keyboard('s');
@@ -265,7 +269,7 @@ describe('Tree', () => {
 
     it('sorts the root with the button above the tree', async () => {
       serve();
-      render(<I18nProvider lang="en"><Tree onSummary={vi.fn()} expandRequest={null} /></I18nProvider>);
+      show();
       await screen.findByRole('treeitem', { name: 'a' });
       await userEvent.click(screen.getByRole('button', { name: 'Largest first' }));
       await waitFor(() => expect(api.treeChildren).toHaveBeenCalledWith('', 'size'));

@@ -2,19 +2,14 @@
 // signer`) and checks it with verify-release.mjs, so a manifest this script writes is one the
 // release check, and through it the updater, accepts.
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeLatestJson } from './make-latest-json.mjs';
+import { copyOfGoodRelease, here, pubkey } from './release-fixtures.mjs';
 import { verifyRelease } from './verify-release.mjs';
 
-// Paths, not URLs: under jsdom `URL` is jsdom's, which node:fs does not take.
-const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, 'make-latest-json.mjs');
-const fixtures = join(here, 'fixtures', 'release');
-const pubkey = readFileSync(join(fixtures, 'pubkey.txt'), 'utf8');
 const exe = 'replica-sync_1.2.3_x64-setup.exe';
 const appImage = 'replica-sync_1.2.3_amd64.AppImage';
 const repo = 'example/replica-sync';
@@ -22,8 +17,7 @@ const repo = 'example/replica-sync';
 let dir;
 /** The good release's installers and .sig files, without its latest.json. */
 const signed = () => {
-  dir = mkdtempSync(join(tmpdir(), 'make-latest-json-'));
-  cpSync(join(fixtures, 'good'), dir, { recursive: true });
+  dir = copyOfGoodRelease('make-latest-json-');
   rmSync(join(dir, 'latest.json'));
   return dir;
 };

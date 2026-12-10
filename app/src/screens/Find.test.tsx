@@ -1,7 +1,5 @@
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider } from '../i18n';
+import { renderIn, screen, userEvent, waitFor } from '../test-utils';
 import type { FindPage, NodeView, PreviewSummary } from '../api';
 
 vi.mock('../api', () => ({ api: { treeFind: vi.fn(), toggle: vi.fn() } }));
@@ -24,7 +22,7 @@ const file = (path: string, tick: NodeView['tick'] = 'on'): NodeView => ({
 const found = (nodes: NodeView[], totalMatches = nodes.length): FindPage => ({ nodes, totalMatches });
 
 const setup = (onToggled = vi.fn()) => {
-  render(<I18nProvider lang="en"><Find summary={summary} onToggled={onToggled} /></I18nProvider>);
+  renderIn(<Find summary={summary} onToggled={onToggled} />);
   return onToggled;
 };
 
