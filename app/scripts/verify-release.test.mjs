@@ -356,6 +356,66 @@ describe('verify-release, signatures against the bytes', () => {
       .toEqual(['the configured public key is not readable (the key line is 3 bytes, not 42)']);
   });
 
+  it('reports a latest.json that is not JSON, after the problems found before it', () => {
+    const d = signed();
+    writeFileSync(join(d, 'latest.json'), '{ nope');
+    const [only, ...more] = check(d);
+    expect(more).toEqual([]);
+    expect(only).toMatch(/^latest\.json is not valid JSON \(/);
+  });
+
+  it('fails every platform when latest.json lists none', () => {
+    const d = signed();
+    writeFileSync(join(d, 'latest.json'), JSON.stringify({ version: '1.2.3' }));
+    expect(check(d)).toEqual([
+      'latest.json has no windows-x86_64 entry',
+      'latest.json has no linux-x86_64 entry',
+    ]);
+  });
+
+  it.each([
+    ['is missing', undefined],
+    ['is empty', ''],
+    ['is only whitespace', '  \n'],
+    ['is not a string', 42],
+  ])('fails an entry whose signature %s', (_, value) => {
+    const d = signed();
+    editLatest(d, (p) => {
+      if (value === undefined) delete p['windows-x86_64'].signature;
+      else p['windows-x86_64'].signature = value;
+    });
+    expect(check(d)).toEqual(['latest.json windows-x86_64 has no signature']);
+  });
+
+  it('fails an entry whose url is not a url, without checking its signature', () => {
+    const d = signed();
+    editLatest(d, (p) => { p['windows-x86_64'].url = 'not a url'; });
+    expect(check(d)).toEqual(['latest.json windows-x86_64 url "not a url" names no asset in the release']);
+  });
+
+  it('fails an entry whose url names no asset in the release, even a well-formed one', () => {
+    const d = signed();
+    editLatest(d, (p) => { p['linux-x86_64'].url = url('gone.AppImage'); });
+    expect(check(d)).toEqual([
+      `latest.json linux-x86_64 url "${url('gone.AppImage')}" names no asset in the release`,
+      `latest.json linux-x86_64 url "${url('gone.AppImage')}" is not the linux-x86_64 installer (*_amd64.AppImage)`,
+    ]);
+  });
+
+  it('fails an entry for a platform the app does not ship, a null one too', () => {
+    const d = signed();
+    editLatest(d, (p) => {
+      p['darwin-aarch64'] = { signature: p['windows-x86_64'].signature, url: url(exe) };
+      p['freebsd-x86_64'] = null;
+    });
+    expect(check(d)).toEqual([
+      'latest.json has a darwin-aarch64 entry, which is not a platform this app ships',
+      'latest.json freebsd-x86_64 has no signature',
+      'latest.json freebsd-x86_64 url "undefined" names no asset in the release',
+      'latest.json has a freebsd-x86_64 entry, which is not a platform this app ships',
+    ]);
+  });
+
   it('fails from the command line when a signature does not verify', () => {
     const d = signed();
     const confDir = mkdtempSync(join(tmpdir(), 'verify-release-conf-'));
