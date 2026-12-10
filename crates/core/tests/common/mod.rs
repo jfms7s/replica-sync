@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 //! Helpers for the integration tests. `src/testutil.rs` has a twin set for the
-//! unit tests: integration tests can't see `#[cfg(test)]` modules.
+//! unit tests: integration tests can't see `#[cfg(test)]` modules. What both
+//! need lives in `src/testutil_shared.rs`.
 
 use replica_sync_core::execute::{Control, ExecContext, Progress, RunReport, execute};
 use replica_sync_core::model::CaseMode;
@@ -13,13 +14,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+#[path = "../../src/testutil_shared.rs"]
+mod shared;
+pub use shared::*;
+
 pub const T0: i64 = 1_700_000_000;
 
 pub fn write_file(root: &Path, rel: &str, content: &[u8], secs: i64) {
-    let p = root.join(rel);
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(&p, content).unwrap();
-    filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    write_at(&root.join(rel), content, secs);
 }
 
 /// Files under `root` as rel → bytes. `skip_trash` leaves out `.sync-trash`.
@@ -105,33 +107,4 @@ pub fn dirs() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     fs::create_dir_all(&s).unwrap();
     fs::create_dir_all(&r).unwrap();
     (d, s, r)
-}
-
-/// Sets `path` to `mode` and puts its previous mode back on drop, so a failed
-/// assertion in a permission test can't leave an unreadable temp dir behind
-/// (`tempfile` could not clean it up). Twin of `testutil::ModeGuard`.
-#[cfg(unix)]
-pub struct ModeGuard {
-    path: std::path::PathBuf,
-    previous: fs::Permissions,
-}
-
-#[cfg(unix)]
-impl ModeGuard {
-    pub fn set(path: &Path, mode: u32) -> ModeGuard {
-        use std::os::unix::fs::PermissionsExt;
-        let previous = fs::metadata(path).unwrap().permissions();
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        ModeGuard {
-            path: path.to_path_buf(),
-            previous,
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ModeGuard {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, self.previous.clone());
-    }
 }

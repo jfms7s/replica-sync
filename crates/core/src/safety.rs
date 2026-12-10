@@ -156,17 +156,23 @@ mod tests {
         );
     }
 
+    /// `Docs/x.txt` is refused as leaving the replica at `root`.
+    #[cfg(any(unix, windows))]
+    fn assert_docs_escapes(root: &Path) {
+        let r = ReplicaRoot::new(root).unwrap();
+        assert!(matches!(
+            r.target(&rel("Docs/x.txt")),
+            Err(SafetyError::Escapes(_))
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinked_parent_pointing_outside_is_refused() {
         let outside = tempfile::tempdir().unwrap();
         let d = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), d.path().join("Docs")).unwrap();
-        let r = ReplicaRoot::new(d.path()).unwrap();
-        assert!(matches!(
-            r.target(&rel("Docs/x.txt")),
-            Err(SafetyError::Escapes(_))
-        ));
+        assert_docs_escapes(d.path());
     }
 
     /// An ancestor that can't be searched is an error, never "not there".
@@ -209,11 +215,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let d = tempfile::tempdir().unwrap();
         crate::testutil::junction(&d.path().join("Docs"), outside.path());
-        let r = ReplicaRoot::new(d.path()).unwrap();
-        assert!(matches!(
-            r.target(&rel("Docs/x.txt")),
-            Err(SafetyError::Escapes(_))
-        ));
+        assert_docs_escapes(d.path());
     }
 
     #[cfg(windows)]
