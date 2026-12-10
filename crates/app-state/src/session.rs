@@ -355,52 +355,10 @@ impl Session {
 
     pub fn save_pair(&mut self, input: PairInput, volumes: &dyn Volumes) -> Result<Pair, AppError> {
         self.ensure_idle()?;
-        if input.name.trim().is_empty() {
-            return Err(AppError::new("pair.nameRequired"));
-        }
-        check_trash_days(input.trash_days)?;
-        SkipRules::new(&input.user_rules)?;
+        check_pair_input(&input)?;
         let pair = match &input.id {
-            None => {
-                let (Some(source), Some(replica)) = (&input.source, &input.replica) else {
-                    return Err(AppError::new("pair.foldersRequired"));
-                };
-                pairs::create_pair(
-                    NewPair {
-                        name: &input.name,
-                        source,
-                        replica,
-                        user_rules: input.user_rules.clone(),
-                        trash_days: input.trash_days,
-                        allow_same_volume: input.allow_same_volume,
-                    },
-                    volumes,
-                )?
-            }
-            Some(id) => {
-                let mut pair = self.pair(id)?.clone();
-                // With both folders changing, the source is checked against the
-                // new replica in the second step, not against the old one here.
-                if let Some(folder) = &input.source {
-                    let allow = input.allow_same_volume || input.replica.is_some();
-                    pairs::relink_source(&mut pair, folder, allow, volumes)?;
-                }
-                if let Some(folder) = &input.replica {
-                    let allow = input.allow_same_volume;
-                    pairs::relink_replica(&mut pair, FIRST_REPLICA, folder, allow, volumes)?;
-                }
-                let moved = input.source.is_some() || input.replica.is_some();
-                if moved
-                    && (pair.replicas().iter()).any(|r| r.side.volume_id == pair.source.volume_id)
-                    && !input.allow_same_volume
-                {
-                    return Err(AppError::new("pair.sameVolume"));
-                }
-                pair.name = input.name.trim().to_owned();
-                pair.user_rules = input.user_rules.clone();
-                pair.trash_days = input.trash_days;
-                pair
-            }
+            None => new_pair_from(&input, volumes)?,
+            Some(id) => self.edited_pair(id, &input, volumes)?,
         };
         self.check_other_pairs(&pair, None, volumes)?;
         let before = self.store.pairs.clone();
@@ -409,6 +367,26 @@ impl Session {
         if self.current.as_ref().is_some_and(|c| c.pair_id == pair.id) {
             self.current = None; // the preview no longer matches the pair
         }
+        Ok(pair)
+    }
+
+    /// The saved pair `id` with `input`'s folders relinked and its name,
+    /// rules and trash days replaced.
+    fn edited_pair(
+        &self,
+        id: &str,
+        input: &PairInput,
+        volumes: &dyn Volumes,
+    ) -> Result<Pair, AppError> {
+        let mut pair = self.pair(id)?.clone();
+        relink_folders(&mut pair, input, volumes)?;
+        let moved = input.source.is_some() || input.replica.is_some();
+        if moved && !input.allow_same_volume && shares_source_volume(&pair) {
+            return Err(AppError::new("pair.sameVolume"));
+        }
+        pair.name = input.name.trim().to_owned();
+        pair.user_rules = input.user_rules.clone();
+        pair.trash_days = input.trash_days;
         Ok(pair)
     }
 
@@ -1078,6 +1056,58 @@ fn preview_file_name(pair_name: &str) -> String {
     } else {
         format!("{stem}-preview.txt")
     }
+}
+
+/// The checks on a saved pair's name, trash days and rules.
+fn check_pair_input(input: &PairInput) -> Result<(), AppError> {
+    if input.name.trim().is_empty() {
+        return Err(AppError::new("pair.nameRequired"));
+    }
+    check_trash_days(input.trash_days)?;
+    SkipRules::new(&input.user_rules)?;
+    Ok(())
+}
+
+/// Points `pair` at the folders `input` names, if any.
+fn relink_folders(
+    pair: &mut Pair,
+    input: &PairInput,
+    volumes: &dyn Volumes,
+) -> Result<(), AppError> {
+    // With both folders changing, the source is checked against the
+    // new replica in the second step, not against the old one here.
+    if let Some(folder) = &input.source {
+        let allow = input.allow_same_volume || input.replica.is_some();
+        pairs::relink_source(pair, folder, allow, volumes)?;
+    }
+    if let Some(folder) = &input.replica {
+        let allow = input.allow_same_volume;
+        pairs::relink_replica(pair, FIRST_REPLICA, folder, allow, volumes)?;
+    }
+    Ok(())
+}
+
+/// A new pair from `input`, which must name both folders.
+fn new_pair_from(input: &PairInput, volumes: &dyn Volumes) -> Result<Pair, AppError> {
+    let (Some(source), Some(replica)) = (&input.source, &input.replica) else {
+        return Err(AppError::new("pair.foldersRequired"));
+    };
+    Ok(pairs::create_pair(
+        NewPair {
+            name: &input.name,
+            source,
+            replica,
+            user_rules: input.user_rules.clone(),
+            trash_days: input.trash_days,
+            allow_same_volume: input.allow_same_volume,
+        },
+        volumes,
+    )?)
+}
+
+/// Some backup disk of `pair` sits on the same drive as its source.
+fn shares_source_volume(pair: &Pair) -> bool {
+    (pair.replicas().iter()).any(|r| r.side.volume_id == pair.source.volume_id)
 }
 
 #[cfg(test)]
