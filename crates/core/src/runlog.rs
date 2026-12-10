@@ -503,6 +503,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_skip_reason_has_its_log_text() {
+        let unreadable = |side| SkipReason::Unreadable {
+            side,
+            detail: "denied".into(),
+        };
+        let cases = [
+            (SkipReason::Link, "link (not followed)"),
+            (
+                SkipReason::FileVsFolder,
+                "a file on one side and a folder on the other",
+            ),
+            (
+                SkipReason::CaseCollision,
+                "two names differ only by capital letters; the backup drive can't hold both",
+            ),
+            (SkipReason::NotRegularFile, "not a regular file"),
+            (
+                SkipReason::ReservedName,
+                "uses a name replica-sync reserves for its temporary files",
+            ),
+            (
+                unreadable(SideKind::Source),
+                "could not read on the source: denied",
+            ),
+            (
+                unreadable(SideKind::Replica),
+                "could not read on the replica: denied",
+            ),
+            (SkipReason::DeletedSinceScan, "deleted since scan"),
+            (SkipReason::ChangedSincePreview, "changed since preview"),
+            (
+                SkipReason::BackOnSource,
+                "back on the source since the preview",
+            ),
+            (SkipReason::AlreadyGone, "already gone"),
+            (SkipReason::NoLongerInReplica, "no longer in the replica"),
+            (SkipReason::FolderNotEmpty, "folder not empty"),
+        ];
+        for (reason, text) in cases {
+            assert_eq!(skip_text(&reason), text, "{reason:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_log_is_private() {
