@@ -532,6 +532,119 @@ fn root_devs(_: &ExecContext) -> Option<(u64, u64)> {
     None
 }
 
+/// What a copy's source looked like in the plan.
+#[derive(Clone, Copy)]
+struct SourceStamp {
+    size: u64,
+    mtime_ns: i64,
+}
+
+impl SourceStamp {
+    fn matches(self, m: &fs::Metadata) -> bool {
+        m.is_file() && m.len() == self.size && modified_ns(m) == self.mtime_ns
+    }
+}
+
+/// Links are never followed on the source (the scan reports them): a file
+/// swapped for a link since the preview is "changed". A link in a parent
+/// folder is still followed (closing that needs `openat`).
+fn check_source_unchanged(
+    src_path: &Path,
+    planned: SourceStamp,
+    ctx: &ExecContext,
+) -> Result<(), Stop> {
+    match fs::symlink_metadata(src_path) {
+        Ok(m) if planned.matches(&m) => Ok(()),
+        Ok(_) => Err(Stop::Skip(SkipReason::ChangedSincePreview)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(Stop::Skip(SkipReason::DeletedSinceScan))
+        }
+        Err(e) => Err(source_stop(&e, ctx)),
+    }
+}
+
+/// Something already at the temp name is a leftover the user kept (its planned
+/// Delete, which runs before copies, was unticked) or something that is not a
+/// regular file. Never remove it outside the trash.
+fn check_temp_name_free(tmp: &Path, replica_root: &Path) -> Result<(), Stop> {
+    match fs::symlink_metadata(tmp) {
+        Ok(_) => Err(Stop::Fail(FailReason::TargetExists)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_stop(&e, replica_root)),
+    }
+}
+
+/// Opens the source without following a link, with the metadata of what the
+/// handle opened, not the path: it is what gets copied.
+fn open_source(
+    src_path: &Path,
+    planned: SourceStamp,
+    ctx: &ExecContext,
+) -> Result<(File, fs::Metadata), Stop> {
+    let src = match open_no_follow(src_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Stop::Skip(SkipReason::DeletedSinceScan));
+        }
+        Err(e) if is_link_refused(&e) => {
+            return Err(Stop::Skip(SkipReason::ChangedSincePreview));
+        }
+        Err(e) => return Err(source_stop(&e, ctx)),
+    };
+    let before = src.metadata().map_err(|e| source_stop(&e, ctx))?;
+    if !planned.matches(&before) {
+        return Err(Stop::Skip(SkipReason::ChangedSincePreview));
+    }
+    Ok((src, before))
+}
+
+/// How a batch's flush went.
+enum BatchSync {
+    /// Every temp is durable.
+    Done,
+    /// The disk filled up: temps that did reach it still become new files.
+    Full,
+    /// The flush failed: temps that did not reach the disk fail with this.
+    Failed(FailReason),
+}
+
+impl BatchSync {
+    fn is_ok(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    fn is_full(&self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+/// A temp the flush leaves unrenamed: one that did not reach a full disk, or,
+/// when only new files may be committed, one that would replace or trash
+/// something.
+fn left_interrupted(w: &Written, which: Commit, full: bool, durable: bool) -> bool {
+    if full && !durable {
+        return true;
+    }
+    which == Commit::CreatesOnly && (w.replaces || fs::symlink_metadata(&w.dest).is_ok())
+}
+
+/// The outcome a commit reports; a fatal stop is the reason to end the run.
+fn commit_outcome(result: Result<(), Stop>) -> Result<Outcome, StopReason> {
+    match result {
+        Ok(()) => Ok(Outcome::Applied),
+        Err(Stop::Skip(r)) => Ok(Outcome::Skipped(r)),
+        Err(Stop::Fail(r)) => Ok(Outcome::Failed(r)),
+        Err(Stop::Cancelled) => unreachable!("commit never waits on the control"),
+        Err(Stop::Fatal(reason)) => Err(reason),
+    }
+}
+
+/// Why renaming a batch stopped the run, and the copy it cut short, if any.
+struct Halt {
+    reason: StopReason,
+    unfinished: Option<Written>,
+}
+
 impl Run<'_, '_> {
     fn check_roots(&self) -> Option<StopReason> {
         if !self.ctx.control.proceed() {
@@ -644,71 +757,13 @@ impl Run<'_, '_> {
         let ctx = self.ctx;
         let root = ctx.replica.path();
         let src_path = rel.to_path(ctx.source_root);
-        // Links are never followed on the source (the scan reports them): a
-        // file swapped for a link since the preview is "changed". A link in a
-        // parent folder is still followed (closing that needs `openat`).
-        let unchanged =
-            |m: &fs::Metadata| m.is_file() && m.len() == size && modified_ns(m) == mtime_ns;
-        match fs::symlink_metadata(&src_path) {
-            Ok(m) if unchanged(&m) => {}
-            Ok(_) => return Err(Stop::Skip(SkipReason::ChangedSincePreview)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(Stop::Skip(SkipReason::DeletedSinceScan));
-            }
-            Err(e) => return Err(source_stop(&e, ctx)),
-        }
-        let parent = rel.parent();
-        let known_dir = parent.as_ref().is_some_and(|p| self.made_dirs.contains(p));
-        let dest = if known_dir {
-            act(ctx, ctx.replica.target(rel))?
-        } else {
-            act(ctx, ctx.replica.create_parent(rel))?
-        };
-        if let Some(p) = parent {
-            self.made_dirs.insert(p);
-        }
+        let planned = SourceStamp { size, mtime_ns };
+        check_source_unchanged(&src_path, planned, ctx)?;
+        let (dest, known_dir) = self.prepare_dest(rel)?;
         let tmp = temp_path(&dest);
-        // Something already at the temp name is a leftover the user kept (its
-        // planned Delete, which runs before copies, was unticked) or something
-        // that is not a regular file. Never remove it outside the trash.
-        match fs::symlink_metadata(&tmp) {
-            Ok(_) => return Err(Stop::Fail(FailReason::TargetExists)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_stop(&e, root)),
-        }
-        // Until `create_new` succeeds the temp name is not ours: an error before
-        // that point must not remove whatever is there.
-        let src = match open_no_follow(&src_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(Stop::Skip(SkipReason::DeletedSinceScan));
-            }
-            Err(e) if is_link_refused(&e) => {
-                return Err(Stop::Skip(SkipReason::ChangedSincePreview));
-            }
-            Err(e) => return Err(source_stop(&e, ctx)),
-        };
-        // What the handle opened, not the path: it is what gets copied.
-        let before = src.metadata().map_err(|e| source_stop(&e, ctx))?;
-        if !unchanged(&before) {
-            return Err(Stop::Skip(SkipReason::ChangedSincePreview));
-        }
-        let temp_rel = safety::with_suffix(rel, TEMP_SUFFIX);
-        let mut created = ctx.replica.create_new(&temp_rel);
-        if known_dir
-            && matches!(&created, Err(SafetyError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
-        {
-            // The folder made earlier in this run is gone: make it again, once.
-            act(ctx, ctx.replica.create_parent(rel))?;
-            created = ctx.replica.create_new(&temp_rel);
-        }
-        let out = match created {
-            Ok((_, out)) => out,
-            Err(SafetyError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(Stop::Fail(FailReason::TargetExists));
-            }
-            Err(e) => return Err(safety_stop(e, root)),
-        };
+        check_temp_name_free(&tmp, root)?;
+        let (src, before) = open_source(&src_path, planned, ctx)?;
+        let out = self.create_temp(rel, known_dir)?;
         if self.buf.is_empty() {
             self.buf = vec![0u8; CHUNK];
         }
@@ -744,10 +799,49 @@ impl Run<'_, '_> {
         Ok(())
     }
 
+    /// The replica path for `rel`, making its folder unless this run already
+    /// did. The flag says the folder was known from an earlier copy.
+    fn prepare_dest(&mut self, rel: &RelPath) -> Result<(PathBuf, bool), Stop> {
+        let ctx = self.ctx;
+        let parent = rel.parent();
+        let known_dir = parent.as_ref().is_some_and(|p| self.made_dirs.contains(p));
+        let dest = if known_dir {
+            act(ctx, ctx.replica.target(rel))?
+        } else {
+            act(ctx, ctx.replica.create_parent(rel))?
+        };
+        if let Some(p) = parent {
+            self.made_dirs.insert(p);
+        }
+        Ok((dest, known_dir))
+    }
+
+    /// Creates the empty temp for `rel`. Until `create_new` succeeds the temp
+    /// name is not ours: an error before that point must not remove whatever
+    /// is there.
+    fn create_temp(&self, rel: &RelPath, known_dir: bool) -> Result<File, Stop> {
+        let ctx = self.ctx;
+        let temp_rel = safety::with_suffix(rel, TEMP_SUFFIX);
+        let mut created = ctx.replica.create_new(&temp_rel);
+        if known_dir
+            && matches!(&created, Err(SafetyError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
+        {
+            // The folder made earlier in this run is gone: make it again, once.
+            act(ctx, ctx.replica.create_parent(rel))?;
+            created = ctx.replica.create_new(&temp_rel);
+        }
+        match created {
+            Ok((_, out)) => Ok(out),
+            Err(SafetyError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                Err(Stop::Fail(FailReason::TargetExists))
+            }
+            Err(e) => Err(safety_stop(e, ctx.replica.path())),
+        }
+    }
+
     /// Makes the batch durable with one flush, then renames its temps into place
     /// in plan order, re-checking each source first. False once the run stopped.
-    fn flush(&mut self, mut which: Commit) -> bool {
-        let root = self.ctx.replica.path();
+    fn flush(&mut self, which: Commit) -> bool {
         if self
             .batch
             .items
@@ -757,43 +851,70 @@ impl Run<'_, '_> {
             // Re-check the drives before the batch's first rename into place.
             self.last_drive_check.set(None);
         }
+        let sync = match self.sync_batch() {
+            Ok(sync) => sync,
+            Err(reason) => {
+                self.interrupt_batch(reason);
+                return false;
+            }
+        };
+        // A disk that filled up during the flush: temps that did reach the disk
+        // still become new files (as for a full disk while writing); the rest
+        // are interrupted and the run stops after the batch.
+        let which = if sync.is_full() {
+            Commit::CreatesOnly
+        } else {
+            which
+        };
+        self.rename_batch(which, &sync)
+    }
+
+    /// Flushes the replica when a waiting temp is not synced on its own. A
+    /// fatal error is the reason to stop; the others are told to the renames.
+    fn sync_batch(&mut self) -> Result<BatchSync, StopReason> {
         let unsynced = self
             .batch
             .items
             .iter()
             .any(|i| matches!(i, Pending::Written(w) if !w.synced));
-        let mut sync_failed = None;
-        // A disk that filled up during the flush: temps that did reach the disk
-        // still become new files (as for a full disk while writing); the rest
-        // are interrupted and the run stops after the batch.
-        let mut full = false;
-        if unsynced && let Err(e) = self.disk.flush() {
-            match io_stop(&e, root) {
-                Stop::Fatal(StopReason::ReplicaFull) => {
-                    full = true;
-                    which = Commit::CreatesOnly;
-                }
-                Stop::Fatal(r) => {
-                    // Copies waiting for this flush were cut short: report them.
-                    for item in std::mem::take(&mut self.batch.items) {
-                        match item {
-                            Pending::Written(w) => {
-                                self.disk.remove_temp(root, &w.tmp);
-                                self.uncount(w.len);
-                                self.interrupted(w.id, &w.rel);
-                            }
-                            Pending::Done(r) => self.finish(r.id, &r.path, r.outcome),
-                        }
-                    }
-                    self.batch.bytes = 0;
-                    self.stop(r);
-                    return false;
-                }
-                Stop::Fail(r) => sync_failed = Some(r),
-                Stop::Skip(_) | Stop::Cancelled => unreachable!("io_stop only fails"),
+        if !unsynced {
+            return Ok(BatchSync::Done);
+        }
+        let Err(e) = self.disk.flush() else {
+            return Ok(BatchSync::Done);
+        };
+        match io_stop(&e, self.ctx.replica.path()) {
+            Stop::Fatal(StopReason::ReplicaFull) => Ok(BatchSync::Full),
+            Stop::Fatal(r) => Err(r),
+            Stop::Fail(r) => Ok(BatchSync::Failed(r)),
+            Stop::Skip(_) | Stop::Cancelled => unreachable!("io_stop only fails"),
+        }
+    }
+
+    /// Ends the run on a fatal flush error: copies waiting for this flush were
+    /// cut short, so they are reported.
+    fn interrupt_batch(&mut self, reason: StopReason) {
+        for item in std::mem::take(&mut self.batch.items) {
+            match item {
+                Pending::Written(w) => self.drop_interrupted(&w),
+                Pending::Done(r) => self.finish(r.id, &r.path, r.outcome),
             }
         }
-        let flush_failed = full || sync_failed.is_some();
+        self.batch.bytes = 0;
+        self.stop(reason);
+    }
+
+    /// Removes a written copy's temp, takes it out of the byte counts and
+    /// reports it interrupted.
+    fn drop_interrupted(&mut self, w: &Written) {
+        self.disk.remove_temp(self.ctx.replica.path(), &w.tmp);
+        self.uncount(w.len);
+        self.interrupted(w.id, &w.rel);
+    }
+
+    /// Renames the flushed batch's temps into place in plan order. False once
+    /// the run stopped.
+    fn rename_batch(&mut self, which: Commit, sync: &BatchSync) -> bool {
         let mut items = std::mem::take(&mut self.batch.items).into_iter();
         self.batch.bytes = 0;
         while let Some(item) = items.next() {
@@ -804,53 +925,60 @@ impl Run<'_, '_> {
                 }
                 Pending::Written(w) => w,
             };
-            let durable = w.synced || !flush_failed || self.disk.flushed_despite_error(&w.tmp);
-            if (full && !durable)
-                || which == Commit::CreatesOnly
-                    && (w.replaces || fs::symlink_metadata(&w.dest).is_ok())
-            {
-                self.disk.remove_temp(root, &w.tmp);
-                self.uncount(w.len);
-                self.interrupted(w.id, &w.rel);
-                continue;
+            if let Err(halt) = self.rename_one(w, which, sync) {
+                self.batch.items = halt
+                    .unfinished
+                    .map(Pending::Written)
+                    .into_iter()
+                    .chain(items)
+                    .collect();
+                self.stop(halt.reason);
+                return false;
             }
-            let result = match &sync_failed {
-                Some(r) if !durable => Err(Stop::Fail(r.clone())),
-                _ => match self.check_roots() {
-                    Some(stop) => {
-                        self.batch.items =
-                            std::iter::once(Pending::Written(w)).chain(items).collect();
-                        self.stop(stop);
-                        return false;
-                    }
-                    None => self.commit(&w),
-                },
-            };
-            let outcome = match result {
-                Ok(()) => Outcome::Applied,
-                Err(Stop::Skip(r)) => Outcome::Skipped(r),
-                Err(Stop::Fail(r)) => Outcome::Failed(r),
-                Err(Stop::Cancelled) => unreachable!("commit never waits on the control"),
-                Err(Stop::Fatal(r)) => {
-                    self.disk.remove_temp(root, &w.tmp);
-                    self.uncount(w.len);
-                    self.interrupted(w.id, &w.rel);
-                    self.batch.items = items.collect();
-                    self.stop(r);
-                    return false;
-                }
-            };
-            if outcome != Outcome::Applied {
-                self.disk.remove_temp(root, &w.tmp);
-                self.uncount(w.len);
-            }
-            self.finish(w.id, &w.rel, outcome);
         }
-        if full {
+        if sync.is_full() {
             self.stop(StopReason::ReplicaFull);
             return false;
         }
         true
+    }
+
+    /// Renames one temp of a flushed batch, or reports why it was not applied.
+    fn rename_one(&mut self, w: Written, which: Commit, sync: &BatchSync) -> Result<(), Box<Halt>> {
+        let root = self.ctx.replica.path();
+        let durable = w.synced || sync.is_ok() || self.disk.flushed_despite_error(&w.tmp);
+        if left_interrupted(&w, which, sync.is_full(), durable) {
+            self.drop_interrupted(&w);
+            return Ok(());
+        }
+        let result = match sync {
+            BatchSync::Failed(r) if !durable => Err(Stop::Fail(r.clone())),
+            _ => {
+                if let Some(reason) = self.check_roots() {
+                    return Err(Box::new(Halt {
+                        reason,
+                        unfinished: Some(w),
+                    }));
+                }
+                self.commit(&w)
+            }
+        };
+        let outcome = match commit_outcome(result) {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                self.drop_interrupted(&w);
+                return Err(Box::new(Halt {
+                    reason,
+                    unfinished: None,
+                }));
+            }
+        };
+        if outcome != Outcome::Applied {
+            self.disk.remove_temp(root, &w.tmp);
+            self.uncount(w.len);
+        }
+        self.finish(w.id, &w.rel, outcome);
+        Ok(())
     }
 
     /// Renames one durable temp into place, unless its source changed since it
