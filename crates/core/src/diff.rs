@@ -50,6 +50,25 @@ impl Blocks {
         self.0.entry(k).or_insert((rel, reason));
     }
 
+    /// Links on either side, and keys that are a file on one side and a folder on the other.
+    fn add_links_and_conflicts(&mut self, src: &Index, rep: &Index) {
+        for (k, s) in src {
+            if s.kind == Kind::Link {
+                self.add(k.clone(), s.rel.clone(), SkipReason::Link);
+            }
+        }
+        for (k, r) in rep {
+            if r.kind == Kind::Link {
+                self.add(k.clone(), r.rel.clone(), SkipReason::Link);
+            } else if let Some(s) = src.get(k)
+                && s.kind != r.kind
+                && s.kind != Kind::Link
+            {
+                self.add(k.clone(), s.rel.clone(), SkipReason::FileVsFolder);
+            }
+        }
+    }
+
     fn has_blocked_ancestor(&self, k: &str) -> bool {
         self.0.contains_key("")
             || k.match_indices('/')
@@ -101,6 +120,138 @@ fn pinned_folders(
     pinned
 }
 
+type Index<'a> = BTreeMap<String, &'a Entry>;
+
+/// Every key the plan must leave alone: case collisions, scan problems, links
+/// and file-vs-folder conflicts.
+fn build_blocks(
+    source: &Snapshot,
+    replica: &Snapshot,
+    src: &Index,
+    rep: &Index,
+    collisions: impl IntoIterator<Item = (String, RelPath)>,
+    case: CaseMode,
+) -> Blocks {
+    let mut blocks = Blocks::default();
+    for (k, rel) in collisions {
+        blocks.add(k, rel, SkipReason::CaseCollision);
+    }
+    for (snap, side) in [(source, SideKind::Source), (replica, SideKind::Replica)] {
+        for p in &snap.problems {
+            blocks.add(case.key(&p.rel), p.rel.clone(), problem_reason(p, side));
+        }
+    }
+    blocks.add_links_and_conflicts(src, rep);
+    blocks
+}
+
+/// The `Skipped` changes shown to the user: each blocked key not already
+/// explained by a blocked ancestor.
+fn skipped_changes(blocks: &Blocks) -> impl Iterator<Item = Change> + '_ {
+    blocks
+        .0
+        .iter()
+        .filter(|(k, _)| k.is_empty() || !blocks.has_blocked_ancestor(k))
+        .map(|(_, (rel, reason))| Change::Skipped {
+            path: rel.clone(),
+            reason: reason.clone(),
+        })
+}
+
+/// Splits the replica's leftover temp files into those planned as an ordinary
+/// Delete (so they are shown and go to the trash) and those left alone, which
+/// pin their folder. A block covering the name, or the same name on either
+/// side's listing, keeps the leftover.
+fn partition_leftovers<'a>(
+    source: &Snapshot,
+    replica: &'a Snapshot,
+    src: &Index,
+    rep: &Index,
+    blocks: &Blocks,
+    case: CaseMode,
+) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+    let src_leftovers: HashSet<String> =
+        source.leftovers.iter().map(|e| case.key(&e.rel)).collect();
+    // Two leftovers one key can't tell apart would collide in the trash too.
+    let mut leftover_keys: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &replica.leftovers {
+        *leftover_keys.entry(case.key(&e.rel)).or_default() += 1;
+    }
+    replica.leftovers.iter().partition(|e| {
+        let k = case.key(&e.rel);
+        !blocks.covers(&k)
+            && !src.contains_key(&k)
+            && !rep.contains_key(&k)
+            && !src_leftovers.contains(&k)
+            && leftover_keys[&k] == 1
+    })
+}
+
+fn delete_change(e: &Entry) -> Change {
+    Change::Delete {
+        path: e.rel.clone(),
+        size: e.size,
+        mtime_ns: e.mtime_ns,
+    }
+}
+
+/// A key only the source has: create the file, or make an otherwise-unplanned folder.
+fn plan_source_only(k: &str, s: &Entry, src: &Index, blocks: &Blocks) -> Option<Change> {
+    match s.kind {
+        Kind::File => Some(Change::Create {
+            path: s.rel.clone(),
+            size: s.size,
+            mtime_ns: s.mtime_ns,
+        }),
+        Kind::Dir if !has_planned_children(src, k, blocks) => Some(Change::MkDir {
+            path: s.rel.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// A key only the replica has: delete the file, or remove a folder nothing pins.
+fn plan_replica_only(k: &str, r: &Entry, pinned: &HashSet<String>) -> Option<Change> {
+    match r.kind {
+        Kind::File => Some(delete_change(r)),
+        Kind::Dir if !pinned.contains(k) => Some(Change::RmDir {
+            path: r.rel.clone(),
+        }),
+        Kind::Dir | Kind::Link => None,
+    }
+}
+
+/// A key on both sides: rename to the source's casing, then update content.
+fn plan_both(k: &str, s: &Entry, r: &Entry, pinned: &HashSet<String>, out: &mut Vec<Change>) {
+    // A capital-letters rename of a folder would carry along whatever
+    // the plan leaves alone under it (a blocked key, a hidden path).
+    let carries_pinned = s.kind == Kind::Dir && pinned.contains(k);
+    if s.rel.name() != r.rel.name() && !carries_pinned {
+        let kind = match s.kind {
+            Kind::Dir => MoveKind::DirCaseOnly,
+            _ => MoveKind::File {
+                size: s.size,
+                mtime_ns: s.mtime_ns,
+            },
+        };
+        out.push(Change::Move {
+            from: r.rel.clone(),
+            to: s.rel.clone(),
+            kind,
+        });
+    }
+    if s.kind == Kind::File && !unchanged(s, r) {
+        out.push(Change::Update {
+            path: s.rel.clone(),
+            size: s.size,
+            mtime_ns: s.mtime_ns,
+            replica_size: r.size,
+            replica_mtime_ns: r.mtime_ns,
+            replica_newer: newer_beyond_tolerance(r.mtime_ns, s.mtime_ns),
+        });
+    }
+}
+
 pub fn diff(source: &Snapshot, replica: &Snapshot, case: CaseMode) -> Vec<Change> {
     let mut collisions = BTreeMap::new();
     let src = index(source, case, &mut collisions);
@@ -110,134 +261,26 @@ pub fn diff(source: &Snapshot, replica: &Snapshot, case: CaseMode) -> Vec<Change
     let mut rep_collisions = BTreeMap::new();
     let rep = index(replica, case, &mut rep_collisions);
 
-    let mut blocks = Blocks::default();
-    for (k, rel) in collisions.into_iter().chain(rep_collisions) {
-        blocks.add(k, rel, SkipReason::CaseCollision);
-    }
-    for p in &source.problems {
-        blocks.add(
-            case.key(&p.rel),
-            p.rel.clone(),
-            problem_reason(p, SideKind::Source),
-        );
-    }
-    for p in &replica.problems {
-        blocks.add(
-            case.key(&p.rel),
-            p.rel.clone(),
-            problem_reason(p, SideKind::Replica),
-        );
-    }
-    for (k, s) in &src {
-        if s.kind == Kind::Link {
-            blocks.add(k.clone(), s.rel.clone(), SkipReason::Link);
-        }
-    }
-    for (k, r) in &rep {
-        if r.kind == Kind::Link {
-            blocks.add(k.clone(), r.rel.clone(), SkipReason::Link);
-        } else if let Some(s) = src.get(k)
-            && s.kind != r.kind
-            && s.kind != Kind::Link
-        {
-            blocks.add(k.clone(), s.rel.clone(), SkipReason::FileVsFolder);
-        }
-    }
+    let blocks = build_blocks(
+        source,
+        replica,
+        &src,
+        &rep,
+        collisions.into_iter().chain(rep_collisions),
+        case,
+    );
+    let mut out: Vec<Change> = skipped_changes(&blocks).collect();
 
-    let mut out = Vec::new();
-    for (k, (rel, reason)) in &blocks.0 {
-        if k.is_empty() || !blocks.has_blocked_ancestor(k) {
-            out.push(Change::Skipped {
-                path: rel.clone(),
-                reason: reason.clone(),
-            });
-        }
-    }
-
-    // A replica leftover temp file is planned as an ordinary Delete (so it is
-    // shown and goes to the trash), unless a block covers it or the same name is
-    // on the source; then it is left alone and pins its folder.
-    let src_leftovers: HashSet<String> =
-        source.leftovers.iter().map(|e| case.key(&e.rel)).collect();
-    // Two leftovers one key can't tell apart would collide in the trash too.
-    let mut leftover_keys: BTreeMap<String, usize> = BTreeMap::new();
-    for e in &replica.leftovers {
-        *leftover_keys.entry(case.key(&e.rel)).or_default() += 1;
-    }
-    let (doomed, kept): (Vec<&Entry>, Vec<&Entry>) = replica.leftovers.iter().partition(|e| {
-        let k = case.key(&e.rel);
-        !blocks.covers(&k)
-            && !src.contains_key(&k)
-            && !rep.contains_key(&k)
-            && !src_leftovers.contains(&k)
-            && leftover_keys[&k] == 1
-    });
-    for e in doomed {
-        out.push(Change::Delete {
-            path: e.rel.clone(),
-            size: e.size,
-            mtime_ns: e.mtime_ns,
-        });
-    }
+    let (doomed, kept) = partition_leftovers(source, replica, &src, &rep, &blocks, case);
+    out.extend(doomed.into_iter().map(delete_change));
 
     let pinned = pinned_folders(replica, &kept, &blocks, case);
     let keys: BTreeSet<&String> = src.keys().chain(rep.keys()).collect();
-    for k in keys {
-        if blocks.covers(k) {
-            continue;
-        }
+    for k in keys.into_iter().filter(|k| !blocks.covers(k)) {
         match (src.get(k), rep.get(k)) {
-            (Some(s), None) => match s.kind {
-                Kind::File => out.push(Change::Create {
-                    path: s.rel.clone(),
-                    size: s.size,
-                    mtime_ns: s.mtime_ns,
-                }),
-                Kind::Dir if !has_planned_children(&src, k, &blocks) => out.push(Change::MkDir {
-                    path: s.rel.clone(),
-                }),
-                _ => {}
-            },
-            (None, Some(r)) => match r.kind {
-                Kind::File => out.push(Change::Delete {
-                    path: r.rel.clone(),
-                    size: r.size,
-                    mtime_ns: r.mtime_ns,
-                }),
-                Kind::Dir if !pinned.contains(k) => out.push(Change::RmDir {
-                    path: r.rel.clone(),
-                }),
-                Kind::Dir | Kind::Link => {}
-            },
-            (Some(s), Some(r)) => {
-                // A capital-letters rename of a folder would carry along whatever
-                // the plan leaves alone under it (a blocked key, a hidden path).
-                let carries_pinned = s.kind == Kind::Dir && pinned.contains(k);
-                if s.rel.name() != r.rel.name() && !carries_pinned {
-                    let kind = match s.kind {
-                        Kind::Dir => MoveKind::DirCaseOnly,
-                        _ => MoveKind::File {
-                            size: s.size,
-                            mtime_ns: s.mtime_ns,
-                        },
-                    };
-                    out.push(Change::Move {
-                        from: r.rel.clone(),
-                        to: s.rel.clone(),
-                        kind,
-                    });
-                }
-                if s.kind == Kind::File && !unchanged(s, r) {
-                    out.push(Change::Update {
-                        path: s.rel.clone(),
-                        size: s.size,
-                        mtime_ns: s.mtime_ns,
-                        replica_size: r.size,
-                        replica_mtime_ns: r.mtime_ns,
-                        replica_newer: newer_beyond_tolerance(r.mtime_ns, s.mtime_ns),
-                    });
-                }
-            }
+            (Some(s), None) => out.extend(plan_source_only(k, s, &src, &blocks)),
+            (None, Some(r)) => out.extend(plan_replica_only(k, r, &pinned)),
+            (Some(s), Some(r)) => plan_both(k, s, r, &pinned, &mut out),
             (None, None) => unreachable!("key came from one of the maps"),
         }
     }
