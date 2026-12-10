@@ -148,41 +148,15 @@ impl TrashWriter {
         let dest = rel.to_path(&files_dir);
         let dest_dir = dest.parent().expect("a trashed path is never the root");
         fs::create_dir_all(dest_dir)?;
-        let manifest_path = run_dir.join(MANIFEST);
-        let mut attempt = || -> io::Result<()> {
-            if fs::symlink_metadata(&dest).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{rel} is already in trash run {run_dir:?}"),
-                ));
-            }
-            let line = serde_json::to_string(&ManifestLine::Item(TrashItem {
-                path: rel.clone(),
-                size,
-                mtime_ns,
-                reason,
-            }))
-            .map_err(io::Error::other)?;
-            let recorded = manifest.metadata()?.len();
-            fs::rename(&from, &dest)?;
-            if let Err(e) = append_line(manifest, &manifest_path, &line) {
-                // Undo, so a full or failing disk never leaves a trashed file the
-                // manifest does not list (or a torn line that hides later ones).
-                return Err(undo_move(&manifest_path, recorded, &dest, &from, e));
-            }
-            Ok(())
+        let item = TrashItem {
+            path: rel.clone(),
+            size,
+            mtime_ns,
+            reason,
         };
-        let result = attempt();
+        let result = rename_and_record(&from, &dest, item, run_dir, manifest);
         if result.is_err() {
-            // The folders made for `dest` above, if nothing else is in them.
-            for dir in dest_dir
-                .ancestors()
-                .take_while(|d| *d != files_dir.as_path())
-            {
-                if fs::remove_dir(dir).is_err() {
-                    break;
-                }
-            }
+            remove_made_dirs(dest_dir, &files_dir);
         }
         result
     }
@@ -205,6 +179,43 @@ impl TrashWriter {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+}
+
+/// Renames `from` to `dest` in the run and appends the manifest line for it,
+/// undoing the rename if the line cannot be written.
+fn rename_and_record(
+    from: &Path,
+    dest: &Path,
+    item: TrashItem,
+    run_dir: &Path,
+    manifest: &mut File,
+) -> io::Result<()> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is already in trash run {run_dir:?}", item.path),
+        ));
+    }
+    let manifest_path = run_dir.join(MANIFEST);
+    let line = serde_json::to_string(&ManifestLine::Item(item)).map_err(io::Error::other)?;
+    let recorded = manifest.metadata()?.len();
+    fs::rename(from, dest)?;
+    if let Err(e) = append_line(manifest, &manifest_path, &line) {
+        // Undo, so a full or failing disk never leaves a trashed file the
+        // manifest does not list (or a torn line that hides later ones).
+        return Err(undo_move(&manifest_path, recorded, dest, from, e));
+    }
+    Ok(())
+}
+
+/// Removes the folders made for a failed move's destination, if nothing else
+/// is in them.
+fn remove_made_dirs(dest_dir: &Path, files_dir: &Path) {
+    for dir in dest_dir.ancestors().take_while(|d| *d != files_dir) {
+        if fs::remove_dir(dir).is_err() {
+            break;
         }
     }
 }
@@ -414,21 +425,27 @@ fn run_paths(replica_root: &Path, run_id: &str) -> io::Result<RunPaths> {
     Ok(paths)
 }
 
+/// `Ok(None)` for a missing file or folder, so a caller can skip what another
+/// program removed meanwhile.
+fn if_exists<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Adds every file under `dir` to `out`. Anything that vanishes mid-walk (a
 /// folder or entry removed by another program) is skipped, never the whole walk.
 fn walk_files(dir: &Path, rel: &RelPath, out: &mut Vec<(RelPath, u64)>) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let Some(entries) = if_exists(fs::read_dir(dir))? else {
+        return Ok(());
     };
     for e in entries {
         let e = e?;
         let child = rel.join(&e.file_name().to_string_lossy());
-        let md = match fs::symlink_metadata(e.path()) {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+        let Some(md) = if_exists(fs::symlink_metadata(e.path()))? else {
+            continue;
         };
         if md.is_dir() {
             walk_files(&e.path(), &child, out)?;
@@ -454,10 +471,8 @@ fn list_files(dir: &Path) -> io::Result<Vec<(RelPath, u64)>> {
 /// Removes `dir` and every folder under it that holds no files, deepest first.
 /// Never removes a file; a folder that is not empty is left alone.
 fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let Some(entries) = if_exists(fs::read_dir(dir))? else {
+        return Ok(());
     };
     for e in entries {
         let e = e?;
@@ -609,28 +624,82 @@ pub fn restore(
     paths: &[RelPath],
     on_conflict: OnConflict,
 ) -> Result<usize, RestoreError> {
+    let paths = dedup_paths(paths);
+    let paths = paths.as_slice();
+    let run = run_paths(replica_root, run_id)?;
+    let contents = run_contents(replica_root, run_id)?;
+    require_in_run(&contents, paths)?;
+    let replica = ReplicaRoot::new(replica_root)?;
+    let targets = paths
+        .iter()
+        .map(|p| replica.target(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let conflicts = find_conflicts(paths, &targets, on_conflict)?;
+    displace_conflicts(&replica, paths, &conflicts)?;
+    restore_all(&replica, run_id, &run, paths)?;
+    tidy_run(&run.run);
+    Ok(paths.len())
+}
+
+/// Moves each of `paths` out of the run back into the replica, one manifest
+/// line per file.
+fn restore_all(
+    replica: &ReplicaRoot,
+    run_id: &str,
+    run: &RunPaths,
+    paths: &[RelPath],
+) -> Result<(), RestoreError> {
+    let mut manifest = open_manifest(&run.manifest)?;
+    // Defence in depth: every source must still resolve inside this run's own
+    // `files` folder (a link planted below it would otherwise be followed).
+    let files_root = crate::safety::canonical(&run.files)?;
+    for p in paths {
+        let source = p.to_path(&run.files);
+        check_inside_run(&source, &files_root, run_id, p)?;
+        restore_one(replica, p, &source, &mut manifest, &run.manifest)?;
+    }
+    Ok(())
+}
+
+/// Fails with the first of `paths` that the run does not hold.
+fn require_in_run(contents: &TrashRunContents, paths: &[RelPath]) -> Result<(), RestoreError> {
+    let known: HashSet<&RelPath> = contents.items.iter().map(|i| &i.path).collect();
+    match paths.iter().find(|p| !known.contains(p)) {
+        Some(p) => Err(RestoreError::NotInRun(p.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Moves what sits at the conflicting targets into a new trash run first.
+fn displace_conflicts(
+    replica: &ReplicaRoot,
+    paths: &[RelPath],
+    conflicts: &[(usize, fs::Metadata)],
+) -> io::Result<()> {
+    let mut displaced = TrashWriter::for_replica(replica, new_run_stamp());
+    for (i, md) in conflicts {
+        displaced.move_in(&paths[*i], md.len(), modified_ns(md), TrashReason::Replaced)?;
+    }
+    Ok(())
+}
+
+/// `paths` without repeats, in first-seen order.
+fn dedup_paths(paths: &[RelPath]) -> Vec<RelPath> {
     let mut seen = HashSet::new();
-    let paths: Vec<RelPath> = paths
+    paths
         .iter()
         .filter(|p| seen.insert((*p).clone()))
         .cloned()
-        .collect();
-    let paths = paths.as_slice();
-    let RunPaths {
-        run,
-        files,
-        manifest: manifest_path,
-    } = run_paths(replica_root, run_id)?;
-    let contents = run_contents(replica_root, run_id)?;
-    let known: HashSet<&RelPath> = contents.items.iter().map(|i| &i.path).collect();
-    if let Some(p) = paths.iter().find(|p| !known.contains(p)) {
-        return Err(RestoreError::NotInRun(p.clone()));
-    }
-    let replica = ReplicaRoot::new(replica_root)?;
-    let mut targets = Vec::with_capacity(paths.len());
-    for p in paths {
-        targets.push(replica.target(p)?);
-    }
+        .collect()
+}
+
+/// The indexes (and metadata) of the restore targets that already exist. A
+/// folder in the way always refuses; any existing file refuses under `Refuse`.
+fn find_conflicts(
+    paths: &[RelPath],
+    targets: &[PathBuf],
+    on_conflict: OnConflict,
+) -> Result<Vec<(usize, fs::Metadata)>, RestoreError> {
     // One `symlink_metadata` per target, reused for every check below.
     let conflicts: Vec<(usize, fs::Metadata)> = (0..paths.len())
         .filter_map(|i| fs::symlink_metadata(&targets[i]).ok().map(|m| (i, m)))
@@ -641,42 +710,50 @@ pub fn restore(
     if let (Some((i, _)), OnConflict::Refuse) = (conflicts.first(), on_conflict) {
         return Err(RestoreError::Conflict(paths[*i].clone()));
     }
-    let mut displaced = TrashWriter::for_replica(&replica, new_run_stamp());
-    for (i, md) in &conflicts {
-        displaced.move_in(&paths[*i], md.len(), modified_ns(md), TrashReason::Replaced)?;
+    Ok(conflicts)
+}
+
+/// Refuses a restore source whose folder no longer resolves inside the run.
+fn check_inside_run(
+    source: &Path,
+    files_root: &Path,
+    run_id: &str,
+    p: &RelPath,
+) -> Result<(), RestoreError> {
+    let parent = crate::safety::canonical(source.parent().expect("never the root"))?;
+    if parent.starts_with(files_root) {
+        return Ok(());
     }
-    let mut manifest = open_manifest(&manifest_path)?;
-    // Defence in depth: every source must still resolve inside this run's own
-    // `files` folder (a link planted below it would otherwise be followed).
-    let files_root = crate::safety::canonical(&files)?;
-    for p in paths {
-        let source = p.to_path(&files);
-        let parent = crate::safety::canonical(source.parent().expect("never the root"))?;
-        if !parent.starts_with(&files_root) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("trash run {run_id}: {p} resolves outside the run, which is a link"),
-            )
-            .into());
-        }
-        // Re-checked right before the write: a folder swapped for a link since
-        // the check above is refused, not followed.
-        let target = &replica.create_parent(p)?;
-        let line = serde_json::to_string(&ManifestLine::Restored {
-            restored: p.clone(),
-        })
-        .map_err(io::Error::other)?;
-        // Never over a file created after the conflict check above.
-        let recorded = manifest.metadata()?.len();
-        rename_noreplace(&source, target)?;
-        if let Err(e) = append_line(&mut manifest, &manifest_path, &line) {
-            // Same as `move_in`: no restored file the manifest still lists as trashed.
-            return Err(undo_move(&manifest_path, recorded, target, &source, e).into());
-        }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("trash run {run_id}: {p} resolves outside the run, which is a link"),
+    )
+    .into())
+}
+
+/// Moves one trashed file back and records it in the manifest.
+fn restore_one(
+    replica: &ReplicaRoot,
+    p: &RelPath,
+    source: &Path,
+    manifest: &mut File,
+    manifest_path: &Path,
+) -> Result<(), RestoreError> {
+    // Re-checked right before the write: a folder swapped for a link since
+    // the check above is refused, not followed.
+    let target = &replica.create_parent(p)?;
+    let line = serde_json::to_string(&ManifestLine::Restored {
+        restored: p.clone(),
+    })
+    .map_err(io::Error::other)?;
+    // Never over a file created after the conflict check above.
+    let recorded = manifest.metadata()?.len();
+    rename_noreplace(source, target)?;
+    if let Err(e) = append_line(manifest, manifest_path, &line) {
+        // Same as `move_in`: no restored file the manifest still lists as trashed.
+        return Err(undo_move(manifest_path, recorded, target, source, e).into());
     }
-    drop(manifest);
-    tidy_run(&run);
-    Ok(paths.len())
+    Ok(())
 }
 
 /// Permanently deletes one trash run. The only permanent delete in replica-sync.

@@ -83,6 +83,152 @@ pub fn scan(
     })
 }
 
+/// What one directory item turned out to be.
+enum Item {
+    Entry(Entry),
+    /// A regular file with the reserved temp suffix.
+    Leftover(Entry),
+    /// A regular file: also counted in the live progress.
+    File(Entry),
+    /// A folder to list: its entry is recorded and the walk goes into it.
+    Descend(Entry),
+    Problem(Problem),
+    Unlisted(RelPath),
+}
+
+/// What `walk` gathers from one folder before publishing it in one go.
+#[derive(Default)]
+struct Listing {
+    entries: Vec<Entry>,
+    problems: Vec<Problem>,
+    leftovers: Vec<Entry>,
+    unlisted: Vec<RelPath>,
+    listing_failed: bool,
+}
+
+impl Listing {
+    /// Turns one raw directory item into a classified `Item`; `None` for an
+    /// item whose listing error is already reported for this folder.
+    fn read_item(
+        &mut self,
+        item: io::Result<fs::DirEntry>,
+        dir: &RelPath,
+        rules: &SkipRules,
+    ) -> Option<Item> {
+        let entry = match item {
+            Ok(e) => e,
+            Err(e) => {
+                // A listing that fails part-way blocks the whole folder, with
+                // one row however many items failed.
+                if self.listing_failed {
+                    return None;
+                }
+                self.listing_failed = true;
+                return Some(problem(dir.clone(), ProblemKind::Unreadable, e.to_string()));
+            }
+        };
+        let raw = entry.file_name();
+        let rel = dir.join(&raw.to_string_lossy());
+        if raw.to_str().is_none() {
+            return Some(problem(
+                rel,
+                ProblemKind::Unreadable,
+                "name is not valid Unicode".into(),
+            ));
+        }
+        Some(classify(&entry, rel, rules))
+    }
+
+    /// Records `item`; returns the folder to descend into, if it is one.
+    fn add(&mut self, item: Item, counters: &ScanCounters) -> Option<RelPath> {
+        match item {
+            Item::Entry(e) => self.entries.push(e),
+            Item::Leftover(e) => self.leftovers.push(e),
+            Item::File(e) => {
+                counters.files.fetch_add(1, Ordering::Relaxed);
+                counters.bytes.fetch_add(e.size, Ordering::Relaxed);
+                self.entries.push(e);
+            }
+            Item::Descend(e) => {
+                let rel = e.rel.clone();
+                self.entries.push(e);
+                return Some(rel);
+            }
+            Item::Problem(p) => self.problems.push(p),
+            Item::Unlisted(rel) => self.unlisted.push(rel),
+        }
+        None
+    }
+}
+
+fn problem(rel: RelPath, kind: ProblemKind, detail: String) -> Item {
+    Item::Problem(Problem { rel, kind, detail })
+}
+
+fn link(rel: RelPath) -> Entry {
+    Entry {
+        rel,
+        kind: Kind::Link,
+        size: 0,
+        mtime_ns: 0,
+    }
+}
+
+fn file_entry(rel: RelPath, md: &fs::Metadata) -> Entry {
+    Entry {
+        rel,
+        kind: Kind::File,
+        size: md.len(),
+        mtime_ns: modified_ns(md),
+    }
+}
+
+/// `DirEntry::metadata` does not follow links. Only a regular file with the
+/// temp suffix is a leftover; a link is listed as a link like any other; a
+/// folder is shown as skipped and never descended into.
+fn classify_temp(entry: &fs::DirEntry, rel: RelPath) -> Item {
+    match entry.metadata() {
+        Ok(md) if md.is_file() => Item::Leftover(file_entry(rel, &md)),
+        Ok(md) if md.is_symlink() => Item::Entry(link(rel)),
+        Ok(md) if md.is_dir() => problem(rel, ProblemKind::ReservedName, String::new()),
+        Ok(_) => problem(rel, ProblemKind::NotRegularFile, String::new()),
+        Err(e) => problem(rel, ProblemKind::Unreadable, e.to_string()),
+    }
+}
+
+fn classify(entry: &fs::DirEntry, rel: RelPath, rules: &SkipRules) -> Item {
+    if rel.name().ends_with(TEMP_SUFFIX) {
+        return classify_temp(entry, rel);
+    }
+    let file_type = match entry.file_type() {
+        Ok(t) => t,
+        Err(e) => return problem(rel, ProblemKind::Unreadable, e.to_string()),
+    };
+    if rules.is_skipped(&rel, file_type.is_dir()) {
+        return Item::Unlisted(rel);
+    }
+    if file_type.is_symlink() {
+        return Item::Entry(link(rel));
+    }
+    let md = match entry.metadata() {
+        Ok(m) => m,
+        Err(e) => return problem(rel, ProblemKind::Unreadable, e.to_string()),
+    };
+    if md.is_dir() {
+        Item::Descend(Entry {
+            rel,
+            kind: Kind::Dir,
+            size: 0,
+            mtime_ns: modified_ns(&md),
+        })
+    } else if md.is_file() {
+        Item::File(file_entry(rel, &md))
+    } else {
+        // FIFO, socket or device: never copied, never deleted.
+        problem(rel, ProblemKind::NotRegularFile, String::new())
+    }
+}
+
 fn walk<'s>(
     s: &rayon::Scope<'s>,
     root: &'s Path,
@@ -106,141 +252,24 @@ fn walk<'s>(
             return;
         }
     };
-    let (mut entries, mut problems) = (Vec::new(), Vec::new());
-    let (mut leftovers, mut unlisted) = (Vec::new(), Vec::new());
-    let mut listing_failed = false;
+    let mut listing = Listing::default();
     for (n, item) in read.enumerate() {
         // A folder can hold hundreds of thousands of names: Cancel can't wait
         // for the whole listing.
         if n % CANCEL_CHECK_EVERY == CANCEL_CHECK_EVERY - 1 && counters.is_cancelled() {
             return;
         }
-        let entry = match item {
-            Ok(e) => e,
-            Err(e) => {
-                // A listing that fails part-way blocks the whole folder, with
-                // one row however many items failed.
-                if !listing_failed {
-                    listing_failed = true;
-                    problems.push(Problem {
-                        rel: dir.clone(),
-                        kind: ProblemKind::Unreadable,
-                        detail: e.to_string(),
-                    });
-                }
-                continue;
-            }
+        let Some(item) = listing.read_item(item, &dir, rules) else {
+            continue;
         };
-        let raw = entry.file_name();
-        let rel = dir.join(&raw.to_string_lossy());
-        if raw.to_str().is_none() {
-            problems.push(Problem {
-                rel,
-                kind: ProblemKind::Unreadable,
-                detail: "name is not valid Unicode".into(),
-            });
-            continue;
-        }
-        if rel.name().ends_with(TEMP_SUFFIX) {
-            // `DirEntry::metadata` does not follow links. Only a regular file is
-            // a leftover; a link is listed as a link like any other; a
-            // folder is shown as skipped and never descended into.
-            match entry.metadata() {
-                Ok(md) if md.is_file() => leftovers.push(Entry {
-                    rel,
-                    kind: Kind::File,
-                    size: md.len(),
-                    mtime_ns: modified_ns(&md),
-                }),
-                Ok(md) if md.is_symlink() => entries.push(Entry {
-                    rel,
-                    kind: Kind::Link,
-                    size: 0,
-                    mtime_ns: 0,
-                }),
-                Ok(md) if md.is_dir() => problems.push(Problem {
-                    rel,
-                    kind: ProblemKind::ReservedName,
-                    detail: String::new(),
-                }),
-                Ok(_) => problems.push(Problem {
-                    rel,
-                    kind: ProblemKind::NotRegularFile,
-                    detail: String::new(),
-                }),
-                Err(e) => problems.push(Problem {
-                    rel,
-                    kind: ProblemKind::Unreadable,
-                    detail: e.to_string(),
-                }),
-            }
-            continue;
-        }
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(e) => {
-                problems.push(Problem {
-                    rel,
-                    kind: ProblemKind::Unreadable,
-                    detail: e.to_string(),
-                });
-                continue;
-            }
-        };
-        if rules.is_skipped(&rel, file_type.is_dir()) {
-            unlisted.push(rel);
-            continue;
-        }
-        if file_type.is_symlink() {
-            entries.push(Entry {
-                rel,
-                kind: Kind::Link,
-                size: 0,
-                mtime_ns: 0,
-            });
-            continue;
-        }
-        let md = match entry.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                problems.push(Problem {
-                    rel,
-                    kind: ProblemKind::Unreadable,
-                    detail: e.to_string(),
-                });
-                continue;
-            }
-        };
-        if md.is_dir() {
-            entries.push(Entry {
-                rel: rel.clone(),
-                kind: Kind::Dir,
-                size: 0,
-                mtime_ns: modified_ns(&md),
-            });
+        if let Some(rel) = listing.add(item, counters) {
             s.spawn(move |s| walk(s, root, rel, rules, counters, out));
-        } else if !md.is_file() {
-            // FIFO, socket or device: never copied, never deleted.
-            problems.push(Problem {
-                rel,
-                kind: ProblemKind::NotRegularFile,
-                detail: String::new(),
-            });
-        } else {
-            counters.files.fetch_add(1, Ordering::Relaxed);
-            counters.bytes.fetch_add(md.len(), Ordering::Relaxed);
-            entries.push(Entry {
-                rel,
-                kind: Kind::File,
-                size: md.len(),
-                mtime_ns: modified_ns(&md),
-            });
         }
     }
-    out.entries.lock().unwrap().extend(entries);
-    out.problems.lock().unwrap().extend(problems);
-    out.leftovers.lock().unwrap().extend(leftovers);
-    out.unlisted.lock().unwrap().extend(unlisted);
+    out.entries.lock().unwrap().extend(listing.entries);
+    out.problems.lock().unwrap().extend(listing.problems);
+    out.leftovers.lock().unwrap().extend(listing.leftovers);
+    out.unlisted.lock().unwrap().extend(listing.unlisted);
 }
 
 #[cfg(test)]
@@ -358,13 +387,10 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn symlinks_are_links_and_not_followed() {
-        let d = tempfile::tempdir().unwrap();
-        write_file(d.path(), "real/a.txt", b"1", T0);
-        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
-        let s = scan(d.path(), &no_rules(), &ScanCounters::default()).unwrap();
+    /// `alias` was scanned as exactly one entry, a link whose target is not followed.
+    #[cfg(any(unix, windows))]
+    fn assert_alias_is_one_link(root: &Path) {
+        let s = scan(root, &no_rules(), &ScanCounters::default()).unwrap();
         let alias: Vec<_> = s
             .entries
             .iter()
@@ -374,20 +400,22 @@ mod tests {
         assert_eq!(alias[0].kind, Kind::Link);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_links_and_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        write_file(d.path(), "real/a.txt", b"1", T0);
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
+        assert_alias_is_one_link(d.path());
+    }
+
     #[cfg(windows)]
     #[test]
     fn junctions_are_links_and_not_followed() {
         let d = tempfile::tempdir().unwrap();
         write_file(d.path(), "real/a.txt", b"1", T0);
         crate::testutil::junction(&d.path().join("alias"), &d.path().join("real"));
-        let s = scan(d.path(), &no_rules(), &ScanCounters::default()).unwrap();
-        let alias: Vec<_> = s
-            .entries
-            .iter()
-            .filter(|e| e.rel.as_str().starts_with("alias"))
-            .collect();
-        assert_eq!(alias.len(), 1);
-        assert_eq!(alias[0].kind, Kind::Link);
+        assert_alias_is_one_link(d.path());
     }
 
     #[cfg(unix)]

@@ -118,50 +118,86 @@ fn trees_in(names: &'static [&'static str], case: CaseMode) -> impl Strategy<Val
         tree(names),
         prop::collection::vec(folder, 0..3),
     )
-        .prop_map(move |(s, r, thumbs)| {
-            let s = clean(s, case);
-            let r: BTreeMap<String, u8> = clean(r, case)
-                .into_iter()
-                .filter(|(k, _)| !s.keys().any(|o| conflicts(k, o, case)))
-                .filter(|(k, _)| !folder_case_differs(k, &s, case))
-                .collect();
-            // A folder can hold a Thumbs.db only where no file sits at or above
-            // it. Under `Insensitive` its folders must also be spelled like the
-            // replica's (and, on Linux, the source's) and like each other.
-            let mut known: HashMap<String, String> = HashMap::new();
-            let sides: Vec<&String> = if case == CaseMode::Insensitive && !cfg!(windows) {
-                r.keys().chain(s.keys()).collect()
-            } else {
-                r.keys().collect()
-            };
-            for k in sides {
-                for p in prefixes(k) {
-                    known.entry(fold(&p)).or_insert(p);
-                }
-            }
-            let mut thumbs_out = BTreeSet::new();
-            for f in thumbs {
-                let clash = s.keys().chain(r.keys()).any(|k| {
-                    let (k, f) = match case {
-                        CaseMode::Sensitive => (k.clone(), f.clone()),
-                        CaseMode::Insensitive => (fold(k), fold(&f)),
-                    };
-                    k == f || f.starts_with(&format!("{k}/"))
-                });
-                let spelled = case == CaseMode::Sensitive
-                    || prefixes(&f)
-                        .iter()
-                        .all(|p| known.get(&fold(p)).is_none_or(|e| e == p));
-                if !clash && spelled {
-                    for p in prefixes(&f) {
-                        known.entry(fold(&p)).or_insert(p);
-                    }
-                    thumbs_out.insert(f);
-                }
-            }
-            let thumbs = thumbs_out;
-            (s, r, thumbs)
-        })
+        .prop_map(move |(s, r, thumbs)| clean_trees(s, r, thumbs, case))
+}
+
+/// Filters the generated trees and `Thumbs.db` folders down to ones with no clash.
+fn clean_trees(
+    s: BTreeMap<String, u8>,
+    r: BTreeMap<String, u8>,
+    thumbs: Vec<String>,
+    case: CaseMode,
+) -> Trees {
+    let s = clean(s, case);
+    let r: BTreeMap<String, u8> = clean(r, case)
+        .into_iter()
+        .filter(|(k, _)| !s.keys().any(|o| conflicts(k, o, case)))
+        .filter(|(k, _)| !folder_case_differs(k, &s, case))
+        .collect();
+    let thumbs = clean_thumbs(thumbs, &s, &r, case);
+    (s, r, thumbs)
+}
+
+/// Folder spellings (by folded name) that a `Thumbs.db` folder has to match.
+/// Under `Insensitive` its folders must be spelled like the replica's (and, on
+/// Linux, the source's) and like each other.
+fn known_spellings(
+    s: &BTreeMap<String, u8>,
+    r: &BTreeMap<String, u8>,
+    case: CaseMode,
+) -> HashMap<String, String> {
+    let sides: Vec<&String> = if case == CaseMode::Insensitive && !cfg!(windows) {
+        r.keys().chain(s.keys()).collect()
+    } else {
+        r.keys().collect()
+    };
+    let mut known = HashMap::new();
+    for k in sides {
+        for p in prefixes(k) {
+            known.entry(fold(&p)).or_insert(p);
+        }
+    }
+    known
+}
+
+/// A folder can hold a Thumbs.db only where no file sits at or above it.
+fn thumbs_clash(
+    f: &str,
+    s: &BTreeMap<String, u8>,
+    r: &BTreeMap<String, u8>,
+    case: CaseMode,
+) -> bool {
+    s.keys().chain(r.keys()).any(|k| {
+        let (k, f) = match case {
+            CaseMode::Sensitive => (k.clone(), f.to_owned()),
+            CaseMode::Insensitive => (fold(k), fold(f)),
+        };
+        k == f || f.starts_with(&format!("{k}/"))
+    })
+}
+
+fn clean_thumbs(
+    thumbs: Vec<String>,
+    s: &BTreeMap<String, u8>,
+    r: &BTreeMap<String, u8>,
+    case: CaseMode,
+) -> BTreeSet<String> {
+    let mut known = known_spellings(s, r, case);
+    let mut out = BTreeSet::new();
+    for f in thumbs {
+        let spelled = case == CaseMode::Sensitive
+            || prefixes(&f)
+                .iter()
+                .all(|p| known.get(&fold(p)).is_none_or(|e| e == p));
+        if thumbs_clash(&f, s, r, case) || !spelled {
+            continue;
+        }
+        for p in prefixes(&f) {
+            known.entry(fold(&p)).or_insert(p);
+        }
+        out.insert(f);
+    }
+    out
 }
 
 fn trees() -> impl Strategy<Value = Trees> {
@@ -275,6 +311,43 @@ fn pick(ids: &HashSet<ChangeId>, mask: &[bool]) -> HashSet<ChangeId> {
         .collect()
 }
 
+/// One planned change after a partial run: approved ones reached the source's
+/// state, unapproved ones left the replica as it was.
+fn assert_approval_respected(
+    change: &Change,
+    approved: bool,
+    now: &BTreeMap<String, Vec<u8>>,
+    before: &BTreeMap<String, Vec<u8>>,
+    source: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), TestCaseError> {
+    match change {
+        Change::Delete { path, .. } | Change::Update { path, .. } if !approved => {
+            prop_assert_eq!(
+                now.get(path.as_str()),
+                before.get(path.as_str()),
+                "unapproved {:?}",
+                change
+            );
+        }
+        Change::Create { path, .. } if !approved => {
+            prop_assert!(!now.contains_key(path.as_str()), "unapproved {:?}", change);
+        }
+        Change::Create { path, .. } | Change::Update { path, .. } if approved => {
+            prop_assert_eq!(
+                now.get(path.as_str()),
+                source.get(path.as_str()),
+                "approved {:?}",
+                change
+            );
+        }
+        Change::Delete { path, .. } if approved => {
+            prop_assert!(!now.contains_key(path.as_str()), "approved {:?}", change);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -336,21 +409,7 @@ proptest! {
         let source = files(&s, true);
         for planned in &p.plan.changes {
             let approved = approved.contains(&planned.id);
-            match &planned.change {
-                Change::Delete { path, .. } | Change::Update { path, .. } if !approved => {
-                    prop_assert_eq!(now.get(path.as_str()), before_map.get(path.as_str()), "unapproved {:?}", planned.change);
-                }
-                Change::Create { path, .. } if !approved => {
-                    prop_assert!(!now.contains_key(path.as_str()), "unapproved {:?}", planned.change);
-                }
-                Change::Create { path, .. } | Change::Update { path, .. } if approved => {
-                    prop_assert_eq!(now.get(path.as_str()), source.get(path.as_str()), "approved {:?}", planned.change);
-                }
-                Change::Delete { path, .. } if approved => {
-                    prop_assert!(!now.contains_key(path.as_str()), "approved {:?}", planned.change);
-                }
-                _ => {}
-            }
+            assert_approval_respected(&planned.change, approved, &now, &before_map, &source)?;
         }
         assert_nothing_lost(&r, before.clone())?;
         assert_converges(&s, &r, CaseMode::Sensitive)?;
