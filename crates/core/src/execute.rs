@@ -2146,6 +2146,39 @@ mod tests {
         let tmp = f.rep.join(format!("a.txt{TEMP_SUFFIX}"));
         assert!(fs::symlink_metadata(&tmp).unwrap().is_symlink());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_removed_mid_run_is_made_again_for_the_next_copy() {
+        let f = fixture();
+        write_file(&f.src, "d/a.txt", b"first", T0);
+        write_file(&f.src, "d/b.txt", b"second", T0);
+        let plan = plan_for(&f.src, &f.rep);
+        let dir = f.rep.join("d");
+        let mut removed = false;
+        let report = run_with(
+            &f,
+            &plan,
+            &plan.actionable_ids(),
+            &Control::default(),
+            &mut |p: &Progress| {
+                // After the first copy's last chunk, before the second starts.
+                if !removed && p.bytes_done == 5 && dir.is_dir() {
+                    removed = true;
+                    fs::remove_dir_all(&dir).unwrap();
+                }
+            },
+        );
+        assert!(removed);
+        assert_eq!(report.stopped, None);
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"second");
+        let b = report
+            .results
+            .iter()
+            .find(|r| r.path.as_str() == "d/b.txt")
+            .unwrap();
+        assert_eq!(b.outcome, Outcome::Applied);
+    }
 }
 
 #[cfg(test)]
