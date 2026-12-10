@@ -2,7 +2,7 @@
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Lang } from '../i18n';
-import { renderIn, screen, userEvent, within } from '../test-utils';
+import { renderIn, screen, userEvent, within } from '../test/utils';
 
 vi.mock('../api', () => ({
   api: { savePair: vi.fn(), deletePair: vi.fn(), builtinRules: vi.fn(), getSettings: vi.fn(), addReplica: vi.fn(), relinkReplica: vi.fn(), removeReplica: vi.fn() },

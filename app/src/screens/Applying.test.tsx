@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Lang } from '../i18n';
-import { act, expectFirstListenerDropped, handlers, pendingListeners, recordHandler, renderIn, resetEvents, screen, userEvent } from '../test-utils';
+import { act, expectFirstListenerDropped, handlers, pendingListeners, recordHandler, renderIn, resetEvents, screen, userEvent } from '../test/utils';
 
 vi.mock('../api', () => ({
   api: { apply: vi.fn().mockResolvedValue(undefined), retryFailed: vi.fn().mockResolvedValue(undefined),

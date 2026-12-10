@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Lang } from '../i18n';
-import { renderIn, screen, userEvent } from '../test-utils';
+import { renderIn, screen, userEvent } from '../test/utils';
 
 vi.mock('../api', () => ({ api: { helpBundle: vi.fn() } }));
 import { api } from '../api';

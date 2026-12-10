@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, handlers, recordHandler, renderIn, screen, userEvent } from '../test-utils';
+import { act, handlers, recordHandler, renderIn, screen, userEvent } from '../test/utils';
 
 vi.mock('../api', () => ({
   api: { stopAndClose: vi.fn().mockResolvedValue(undefined) },

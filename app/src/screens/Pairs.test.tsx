@@ -1,7 +1,7 @@
 // app/src/screens/Pairs.test.tsx
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { expectHelpAsksFirst, renderIn, screen, userEvent, within } from '../test-utils';
+import { expectHelpAsksFirst, renderIn, screen, userEvent, within } from '../test/utils';
 import type { Lang } from '../i18n';
 import type { PairView, ReplicaView } from '../api';
 

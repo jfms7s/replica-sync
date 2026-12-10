@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { expect, vi } from 'vitest';
-import { I18nProvider, type Lang } from './i18n';
+import { I18nProvider, type Lang } from '../i18n';
 
 // The testing-library names the screen tests share, so each test file imports them from one place.
 export { act, screen, waitFor, within } from '@testing-library/react';
@@ -29,7 +29,7 @@ export const recordHandler = async (name: string, cb: (p: unknown) => void) => {
 };
 
 /** Forgets earlier listeners and puts `recordHandler` back on the mocked `onEvent`. */
-export function resetEvents(onEvent: typeof import('./api').onEvent) {
+export function resetEvents(onEvent: typeof import('../api').onEvent) {
   for (const k of Object.keys(handlers)) delete handlers[k];
   vi.mocked(onEvent).mockImplementation(recordHandler as never);
 }
@@ -38,7 +38,7 @@ export function resetEvents(onEvent: typeof import('./api').onEvent) {
  * Makes the mocked `onEvent` hand out two listeners that stay pending until `resolvers[i]()` is called;
  * `unlisten[i]` is what listener i's unlisten function is.
  */
-export function pendingListeners(onEvent: typeof import('./api').onEvent) {
+export function pendingListeners(onEvent: typeof import('../api').onEvent) {
   const unlisten = [vi.fn(), vi.fn()];
   const resolvers: (() => void)[] = [];
   vi.mocked(onEvent).mockImplementation((() => {
@@ -49,7 +49,7 @@ export function pendingListeners(onEvent: typeof import('./api').onEvent) {
 }
 
 /** The Get help button must explain what the folder holds before `helpBundle` runs, and run it once on confirming. */
-export async function expectHelpAsksFirst(helpBundle: typeof import('./api').api.helpBundle) {
+export async function expectHelpAsksFirst(helpBundle: typeof import('../api').api.helpBundle) {
   await userEvent.click(screen.getByRole('button', { name: 'Get help' }));
   expect(screen.getByRole('dialog')).toHaveTextContent('It contains the names of your folders and files');
   expect(helpBundle).not.toHaveBeenCalled();

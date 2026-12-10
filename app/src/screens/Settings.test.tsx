@@ -1,6 +1,6 @@
 // app/src/screens/Settings.test.tsx
 import { describe, expect, it, vi } from 'vitest';
-import { renderIn, screen, userEvent } from '../test-utils';
+import { renderIn, screen, userEvent } from '../test/utils';
 import type { SettingsView } from '../api';
 
 vi.mock('../api', () => ({ api: { getSettings: vi.fn(), setSettings: vi.fn(), openLogsFolder: vi.fn() } }));

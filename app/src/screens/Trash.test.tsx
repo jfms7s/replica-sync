@@ -1,7 +1,7 @@
 // app/src/screens/Trash.test.tsx
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, renderIn, screen, userEvent, within } from '../test-utils';
+import { act, renderIn, screen, userEvent, within } from '../test/utils';
 
 vi.mock('../api', () => ({
   api: { trashRuns: vi.fn(), trashContents: vi.fn(), restore: vi.fn(), emptyRun: vi.fn(), openTrashRun: vi.fn() },

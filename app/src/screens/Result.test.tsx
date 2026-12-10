@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { Lang } from '../i18n';
-import { expectHelpAsksFirst, renderIn, screen, userEvent } from '../test-utils';
+import { expectHelpAsksFirst, renderIn, screen, userEvent } from '../test/utils';
 import type { RunView } from '../api';
 
 vi.mock('../api', () => ({

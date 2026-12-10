@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Lang } from '../i18n';
-import { act, renderIn, screen, userEvent, waitFor } from '../test-utils';
+import { act, renderIn, screen, userEvent, waitFor } from '../test/utils';
 import type { ChildrenPage, NodeView } from '../api';
 
 vi.mock('../api', () => ({ api: { treeChildren: vi.fn(), toggle: vi.fn() } }));

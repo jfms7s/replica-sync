@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { renderIn, screen, userEvent, waitFor } from '../test-utils';
+import { renderIn, screen, userEvent, waitFor } from '../test/utils';
 import type { FindPage, NodeView, PreviewSummary } from '../api';
 
 vi.mock('../api', () => ({ api: { treeFind: vi.fn(), toggle: vi.fn() } }));
