@@ -26,7 +26,7 @@ export interface PairView {
   /** The disk a sync goes to unless the other is picked: the connected one synced longest ago. */
   dueReplica: number;
 }
-export interface PairInput {
+interface PairInput {
   id: string | null; name: string; source: string | null; replica: string | null;
   userRules: string[]; trashDays: number; allowSameVolume: boolean;
 }
@@ -107,10 +107,10 @@ export interface ApplyProgress {
   /** Set while the run reads back its spot-check sample. */
   checking: { done: number; total: number } | null;
 }
-export type Outcome = { kind: 'applied' } | { kind: 'skipped'; reason: SkipReason } | { kind: 'failed'; reason: FailReason };
-export interface ChangeResult { id: number; path: RelPath; outcome: Outcome }
+type Outcome = { kind: 'applied' } | { kind: 'skipped'; reason: SkipReason } | { kind: 'failed'; reason: FailReason };
+interface ChangeResult { id: number; path: RelPath; outcome: Outcome }
 /** The post-apply read-back of a sample of the copies. */
-export interface SpotCheck { checked: number; mismatched: number; cancelled: boolean }
+interface SpotCheck { checked: number; mismatched: number; cancelled: boolean }
 export interface RunReport { results: ChangeResult[]; stopped: StopReason | null; trash_run: string | null; spot_check: SpotCheck | null }
 export interface RunView {
   pairId: string; replicaIndex: number; trashDays: number; report: RunReport; notDone: number; logPath: string | null; oldTrashRuns: string[]; warnings: AppError[];
@@ -122,7 +122,7 @@ export interface TrashItem { path: RelPath; size: number; mtime_ns: number; reas
 export interface TrashRunContents { items: TrashItem[]; unrecorded: RelPath[]; bytes: number }
 
 /** A written support bundle: `opened` is false when the file manager could not show it; `folder` is relative to the app data folder. */
-export interface HelpBundle { opened: boolean; folder: string }
+interface HelpBundle { opened: boolean; folder: string }
 
 export const api = {
   startupStatus: () => invoke<void>('startup_status'),
@@ -176,7 +176,7 @@ export const api = {
   openPath: (path: string) => invoke<void>('open_path', { path }),
 };
 
-export type EventName = 'scan-progress' | 'scan-done' | 'apply-progress' | 'apply-done' | 'close-requested';
+type EventName = 'scan-progress' | 'scan-done' | 'apply-progress' | 'apply-done' | 'close-requested';
 
 /** Subscribes to a Rust event; resolves to the unsubscribe function. */
 export async function onEvent<T>(name: EventName, cb: (payload: T) => void): Promise<() => void> {

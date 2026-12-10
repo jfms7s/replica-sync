@@ -57,7 +57,7 @@ describe('changeDetail for the other change types', () => {
   it('explains a skipped change with the reason text', () => {
     expect(detail('en', { type: 'skipped', path: 'a', reason: { code: 'link' } })).toBe('link (not followed)');
     expect(detail('pt-PT', { type: 'skipped', path: 'a', reason: { code: 'link' } })).toBe('atalho (não seguido)');
-    expect(detail('en', { type: 'skipped', path: 'a', reason: { code: 'unreadable', side: 'source', detail: 'boom' } })).toBe(
+    expect(detail('en', { type: 'skipped', path: 'a', reason: { code: 'unreadable', side: 'Source', detail: 'boom' } })).toBe(
       "couldn't read it: boom",
     );
   });
