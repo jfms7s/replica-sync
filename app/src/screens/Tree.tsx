@@ -21,6 +21,52 @@ function ancestors(path: string): string[] {
 
 const isUnder = (p: string, folder: string) => p === folder || p.startsWith(`${folder}/`);
 
+/** What a key press on a row does; `move` goes to the row at that index (clamped by the caller). */
+type KeyAction =
+  | { do: 'move'; to: number }
+  | { do: 'expand' | 'collapse' | 'toggle'; path: string }
+  | { do: 'sort'; path: string; order: SortOrder };
+
+type KeyPress = Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>;
+
+/** Left closes an open folder, otherwise goes to the parent folder's row. */
+function leftAction(i: number, rows: Row[], expanded: Set<string>): KeyAction | null {
+  const { node } = rows[i];
+  if (node.isFolder && expanded.has(node.path)) return { do: 'collapse', path: node.path };
+  const parent = ancestors(node.path).at(-1)!;
+  return parent === '' ? null : { do: 'move', to: rows.findIndex((r) => r.node.path === parent) };
+}
+
+/** Arrow keys: up/down walk the rows, right opens a folder, left closes it or goes to its parent. */
+function arrowAction(key: string, i: number, rows: Row[], expanded: Set<string>): KeyAction | null {
+  const { node } = rows[i];
+  switch (key) {
+    case 'ArrowDown':
+      return { do: 'move', to: i + 1 };
+    case 'ArrowUp':
+      return { do: 'move', to: i - 1 };
+    case 'ArrowRight':
+      return node.isFolder ? { do: 'expand', path: node.path } : null;
+    case 'ArrowLeft':
+      return leftAction(i, rows, expanded);
+    default:
+      return null;
+  }
+}
+
+/** `s` flips an open folder's sort order; space ticks or unticks the row. */
+function commandAction(e: KeyPress, node: NodeView, expanded: Set<string>, orders: Map<string, SortOrder>): KeyAction | null {
+  const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+  if (e.key.toLowerCase() === 's' && plain && node.isFolder && expanded.has(node.path)) {
+    return { do: 'sort', path: node.path, order: orders.get(node.path) === 'size' ? 'name' : 'size' };
+  }
+  return e.key === ' ' && node.tick !== 'none' ? { do: 'toggle', path: node.path } : null;
+}
+
+function keyAction(e: KeyPress, i: number, rows: Row[], expanded: Set<string>, orders: Map<string, SortOrder>): KeyAction | null {
+  return arrowAction(e.key, i, rows, expanded) ?? commandAction(e, rows[i].node, expanded, orders);
+}
+
 /** The Preview's folder tree: loads one folder at a time from Rust and draws only the rows in view. */
 export default function Tree({ onSummary, expandRequest, refreshToken = 0 }: {
   onSummary: (s: PreviewSummary) => void;
@@ -213,7 +259,6 @@ export default function Tree({ onSummary, expandRequest, refreshToken = 0 }: {
     const { rows, lineOf, expanded, expand, collapse, toggle, virtualizer, setOrder } = latest.current;
     // Keys pressed on a control inside the row (the sort button) belong to that control.
     if (e.target !== e.currentTarget) return;
-    const row = rows[i];
     const move = (to: number) => {
       const j = Math.max(0, Math.min(rows.length - 1, to));
       setFocusPath(rows[j].node.path);
@@ -221,16 +266,13 @@ export default function Tree({ onSummary, expandRequest, refreshToken = 0 }: {
       virtualizer.scrollToIndex(lineOf[j]);
       itemRefs.current.get(j)?.focus();
     };
-    const parent = ancestors(row.node.path).at(-1)!;
-    if (e.key === 'ArrowDown') move(i + 1);
-    else if (e.key === 'ArrowUp') move(i - 1);
-    else if (e.key === 'ArrowRight' && row.node.isFolder) void expand(row.node.path);
-    else if (e.key === 'ArrowLeft' && row.node.isFolder && expanded.has(row.node.path)) collapse(row.node.path);
-    else if (e.key === 'ArrowLeft' && parent !== '') move(rows.findIndex((r) => r.node.path === parent));
-    else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && !e.altKey && row.node.isFolder && expanded.has(row.node.path)) {
-      void setOrder(row.node.path, ordersRef.current.get(row.node.path) === 'size' ? 'name' : 'size');
-    } else if (e.key === ' ' && row.node.tick !== 'none') void toggle(row.node.path);
-    else return;
+    const action = keyAction(e, i, rows, expanded, ordersRef.current);
+    if (!action) return;
+    if (action.do === 'move') move(action.to);
+    else if (action.do === 'expand') void expand(action.path);
+    else if (action.do === 'collapse') collapse(action.path);
+    else if (action.do === 'sort') void setOrder(action.path, action.order);
+    else void toggle(action.path);
     e.preventDefault();
   }, []);
 
