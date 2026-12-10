@@ -177,10 +177,8 @@ fn compare(
     (a, b): &mut (Vec<u8>, Vec<u8>),
 ) -> Compared {
     let src_path = rel.to_path(ctx.source_root);
-    // A source that changed since the copy proves nothing about the copy.
-    match fs::symlink_metadata(&src_path) {
-        Ok(m) if m.is_file() && m.len() == size && modified_ns(&m) == mtime_ns => {}
-        _ => return Compared::NotChecked,
+    if !source_unchanged(&src_path, size, mtime_ns) {
+        return Compared::NotChecked;
     }
     let Ok(target) = ctx.replica.target(rel) else {
         return Compared::NotChecked;
@@ -188,11 +186,8 @@ fn compare(
     let (Ok(mut src), Ok(mut copy)) = (open_read(&src_path), open_read(&target)) else {
         return Compared::NotChecked;
     };
-    match copy.metadata() {
-        Ok(m) if !m.is_file() => return Compared::NotChecked,
-        Ok(m) if m.len() != size => return Compared::Differs,
-        Ok(_) => {}
-        Err(_) => return Compared::NotChecked,
+    if let Some(early) = check_copy_size(&copy, size) {
+        return early;
     }
     drop_cached_pages(&copy);
     match same_bytes(&mut src, &mut copy, a, b, ctx.control) {
@@ -200,6 +195,24 @@ fn compare(
         Ok(Some(false)) => Compared::Differs,
         Ok(None) => Compared::Cancelled,
         Err(_) => Compared::NotChecked,
+    }
+}
+
+/// A source that changed since the copy proves nothing about the copy.
+fn source_unchanged(path: &Path, size: u64, mtime_ns: i64) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Ok(m) if m.is_file() && m.len() == size && modified_ns(&m) == mtime_ns
+    )
+}
+
+/// The verdict already settled by the copy's size, if any.
+fn check_copy_size(copy: &File, size: u64) -> Option<Compared> {
+    match copy.metadata() {
+        Ok(m) if !m.is_file() => Some(Compared::NotChecked),
+        Ok(m) if m.len() != size => Some(Compared::Differs),
+        Ok(_) => None,
+        Err(_) => Some(Compared::NotChecked),
     }
 }
 
@@ -300,17 +313,26 @@ mod tests {
         }
     }
 
+    fn exec_ctx<'a>(
+        f: &'a Fx,
+        replica: &'a ReplicaRoot,
+        control: &'a Control,
+        trash_stamp: &str,
+    ) -> ExecContext<'a> {
+        ExecContext {
+            source_root: &f.src,
+            replica,
+            control,
+            trash_stamp: trash_stamp.into(),
+            drive_check: None,
+        }
+    }
+
     /// Plans and applies everything; returns the plan and the report.
     fn apply(f: &Fx, control: &Control) -> (Plan, RunReport) {
         let plan = plan_for(&f.src, &f.rep);
         let replica = ReplicaRoot::new(&f.rep).unwrap();
-        let ctx = ExecContext {
-            source_root: &f.src,
-            replica: &replica,
-            control,
-            trash_stamp: "2026-10-07_120000".into(),
-            drive_check: None,
-        };
+        let ctx = exec_ctx(f, &replica, control, "2026-10-07_120000");
         let ids: HashSet<ChangeId> = plan.actionable_ids();
         let report = execute(&plan, &ids, &ctx, &mut |_: &Progress| {});
         (plan, report)
@@ -325,14 +347,20 @@ mod tests {
         on_progress: &mut dyn FnMut(CheckProgress),
     ) -> SpotCheck {
         let replica = ReplicaRoot::new(&f.rep).unwrap();
-        let ctx = ExecContext {
-            source_root: &f.src,
-            replica: &replica,
-            control,
-            trash_stamp: "2026-10-07_120000".into(),
-            drive_check: None,
-        };
+        let ctx = exec_ctx(f, &replica, control, "2026-10-07_120000");
         spot_check(plan, report, &ctx, limits, on_progress)
+    }
+
+    /// `check` with the default limits and no progress listener.
+    fn check_default(f: &Fx, plan: &Plan, report: &mut RunReport, control: &Control) -> SpotCheck {
+        check(
+            f,
+            plan,
+            report,
+            control,
+            SpotCheckLimits::default(),
+            &mut |_| {},
+        )
     }
 
     /// Overwrites the copy's bytes, keeping its size and modification time.
@@ -372,14 +400,7 @@ mod tests {
         let control = Control::default();
         let (plan, mut report) = apply(&f, &control);
         corrupt(&f.rep.join("b.txt"));
-        let found = check(
-            &f,
-            &plan,
-            &mut report,
-            &control,
-            SpotCheckLimits::default(),
-            &mut |_| {},
-        );
+        let found = check_default(&f, &plan, &mut report, &control);
         assert_eq!((found.checked, found.mismatched), (2, 1));
         let b = report
             .results
@@ -392,13 +413,7 @@ mod tests {
 
         // "Retry failed" copies it again (the bad copy goes to the trash).
         let replica = ReplicaRoot::new(&f.rep).unwrap();
-        let ctx = ExecContext {
-            source_root: &f.src,
-            replica: &replica,
-            control: &control,
-            trash_stamp: "2026-10-07_120001".into(),
-            drive_check: None,
-        };
+        let ctx = exec_ctx(&f, &replica, &control, "2026-10-07_120001");
         let retry = execute(&plan, &report.failed_ids(), &ctx, &mut |_| {});
         assert_eq!((retry.applied(), retry.failed()), (1, 0), "{retry:?}");
         assert_eq!(fs::read(f.rep.join("b.txt")).unwrap(), b"bravo");
@@ -412,14 +427,7 @@ mod tests {
         let control = Control::default();
         let (plan, mut report) = apply(&f, &control);
         fs::write(f.rep.join("a.txt"), b"alph").unwrap();
-        let found = check(
-            &f,
-            &plan,
-            &mut report,
-            &control,
-            SpotCheckLimits::default(),
-            &mut |_| {},
-        );
+        let found = check_default(&f, &plan, &mut report, &control);
         assert_eq!(found.mismatched, 1);
     }
 
@@ -430,14 +438,7 @@ mod tests {
         let control = Control::default();
         let (plan, mut report) = apply(&f, &control);
         write_file(&f.src, "a.txt", b"other", T0 + 60);
-        let found = check(
-            &f,
-            &plan,
-            &mut report,
-            &control,
-            SpotCheckLimits::default(),
-            &mut |_| {},
-        );
+        let found = check_default(&f, &plan, &mut report, &control);
         assert_eq!(found, SpotCheck::default());
         assert_eq!(report.failed(), 0);
     }
