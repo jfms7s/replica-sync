@@ -2459,6 +2459,50 @@ mod tests {
     }
 
     #[test]
+    fn a_trash_run_lists_its_files_and_can_be_emptied() {
+        let mut w = world();
+        write(&w.rep(), "old.txt", b"xyz");
+        write(&w.rep(), "d/older.txt", b"ab");
+        w.scan();
+        w.s.confirm_guard().unwrap();
+        let run = w.apply().report.trash_run.expect("the deletes made a run");
+        let contents = w.s.trash_contents(&w.id, None, &run, &w.v).unwrap();
+        let mut paths: Vec<_> = contents.items.iter().map(|i| i.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec!["d/older.txt", "old.txt"]);
+        assert!(contents.unrecorded.is_empty());
+        assert_eq!(contents.bytes, 5);
+        assert_eq!(
+            w.s.trash_contents("nope", None, &run, &w.v)
+                .unwrap_err()
+                .code,
+            "pair.notFound"
+        );
+
+        w.s.empty_run(&w.id, None, &run, &w.v).unwrap();
+        assert!(!w.rep().join(".sync-trash").join(&run).exists());
+        assert!(w.s.trash_runs(&w.id, None, &w.v).unwrap().is_empty());
+        assert!(w.s.empty_run(&w.id, None, &run, &w.v).is_err());
+    }
+
+    #[test]
+    fn emptying_a_trash_run_waits_for_a_running_job() {
+        let mut w = world();
+        write(&w.rep(), "old.txt", b"x");
+        w.scan();
+        w.s.confirm_guard().unwrap();
+        let run = w.apply().report.trash_run.expect("the delete made a run");
+        write(&w.src(), "a.txt", b"a");
+        w.scan();
+        let _job = w.s.begin_apply(&w.v).unwrap();
+        assert_eq!(
+            w.s.empty_run(&w.id, None, &run, &w.v).unwrap_err().code,
+            "apply.busy"
+        );
+        assert!(w.rep().join(".sync-trash").join(&run).exists());
+    }
+
+    #[test]
     fn trash_works_while_the_source_is_unplugged() {
         let mut w = world();
         write(&w.rep(), "gone.txt", b"g");

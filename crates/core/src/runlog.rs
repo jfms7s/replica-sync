@@ -547,6 +547,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_fail_reason_has_its_log_text() {
+        let cases = [
+            (FailReason::InUse, "in use by another program"),
+            (FailReason::PermissionDenied, "permission denied"),
+            (FailReason::ChangedDuringCopy, "file changed during copy"),
+            (
+                FailReason::TargetExists,
+                "something already exists at the new location",
+            ),
+            (FailReason::OutsideReplica, "outside the replica folder"),
+            (FailReason::Interrupted, "interrupted: the run stopped"),
+            (
+                FailReason::VerifyMismatch,
+                "the spot check read the copy back and it differs from the source",
+            ),
+            (
+                FailReason::Io {
+                    detail: "disk on fire".into(),
+                },
+                "disk on fire",
+            ),
+        ];
+        for (reason, text) in cases {
+            assert_eq!(fail_text(&reason), text, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn every_stop_reason_has_its_log_text() {
+        let cases = [
+            (StopReason::Cancelled, "cancelled by the user"),
+            (
+                StopReason::ReplicaDisconnected,
+                "the backup drive was disconnected",
+            ),
+            (
+                StopReason::SourceDisconnected,
+                "the source drive was disconnected",
+            ),
+            (StopReason::ReplicaFull, "the backup drive is full"),
+            (
+                StopReason::Internal,
+                "stopped by an internal error; scan again to see what is left",
+            ),
+        ];
+        for (reason, text) in cases {
+            assert_eq!(stop_text(&reason), text, "{reason:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_log_is_private() {
