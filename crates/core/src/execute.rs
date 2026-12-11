@@ -2390,7 +2390,7 @@ mod tests {
 
 #[cfg(test)]
 mod apply_tests {
-    use super::tests::{fixture, no_temp_files, run_all, run_with};
+    use super::tests::{Fixture, fixture, no_temp_files, run_all, run_with};
     use super::*;
     use crate::testutil::{T0, ns, plan_for, read_tree, rel, write_file};
     use std::fs;
@@ -2932,6 +2932,145 @@ mod apply_tests {
             stranded_detail(&e, &rel("Photos/a.jpg.replica-sync-rename")),
             "disk said no; the file was left at Photos/a.jpg.replica-sync-rename"
         );
+    }
+
+    /// Runs `body` with an [`ExecContext`] over the fixture's two folders.
+    fn with_ctx<T>(f: &Fixture, body: impl FnOnce(&ExecContext) -> T) -> T {
+        let replica = ReplicaRoot::new(&f.rep).unwrap();
+        let control = Control::default();
+        let ctx = ExecContext {
+            source_root: &f.src,
+            replica: &replica,
+            control: &control,
+            trash_stamp: "2026-10-07_120000".into(),
+            drive_check: None,
+        };
+        body(&ctx)
+    }
+
+    fn stamp(size: u64) -> SourceStamp {
+        SourceStamp {
+            size,
+            mtime_ns: ns(T0),
+        }
+    }
+
+    #[test]
+    fn open_source_hands_back_the_planned_file_and_its_metadata() {
+        let f = fixture();
+        write_file(&f.src, "a.txt", b"abc", T0);
+        let (mut file, md) = with_ctx(&f, |ctx| open_source(&f.src.join("a.txt"), stamp(3), ctx))
+            .ok()
+            .unwrap();
+        assert_eq!((md.len(), modified_ns(&md)), (3, ns(T0)));
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "abc");
+    }
+
+    #[test]
+    fn open_source_skips_a_file_deleted_or_changed_since_the_check() {
+        let f = fixture();
+        write_file(&f.src, "a.txt", b"abc", T0);
+        fs::create_dir(f.src.join("dir")).unwrap();
+        with_ctx(&f, |ctx| {
+            let open = |name: &str, size| open_source(&f.src.join(name), stamp(size), ctx);
+            assert!(matches!(
+                open("gone.txt", 3),
+                Err(Stop::Skip(SkipReason::DeletedSinceScan))
+            ));
+            assert!(matches!(
+                open("a.txt", 4),
+                Err(Stop::Skip(SkipReason::ChangedSincePreview))
+            ));
+            #[cfg(unix)]
+            assert!(matches!(
+                open("dir", 0),
+                Err(Stop::Skip(SkipReason::ChangedSincePreview))
+            ));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_skips_a_file_swapped_for_a_link() {
+        let f = fixture();
+        write_file(&f.src, "real.txt", b"abc", T0);
+        std::os::unix::fs::symlink(f.src.join("real.txt"), f.src.join("a.txt")).unwrap();
+        let r = with_ctx(&f, |ctx| open_source(&f.src.join("a.txt"), stamp(3), ctx));
+        assert!(matches!(
+            r,
+            Err(Stop::Skip(SkipReason::ChangedSincePreview))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_fails_on_other_errors_and_stops_when_the_source_is_gone() {
+        let f = fixture();
+        write_file(&f.src, "a.txt", b"abc", T0);
+        // A file used as a folder: "not a directory", neither missing nor a link.
+        let below_a_file = f.src.join("a.txt").join("b.txt");
+        let r = with_ctx(&f, |ctx| open_source(&below_a_file, stamp(3), ctx));
+        assert!(
+            matches!(&r, Err(Stop::Fail(FailReason::Io { detail })) if !detail.is_empty()),
+            "a readable source root makes it one failed change"
+        );
+        fs::remove_dir_all(&f.src).unwrap();
+        fs::write(&f.src, b"not a folder any more").unwrap();
+        let r = with_ctx(&f, |ctx| open_source(&below_a_file, stamp(3), ctx));
+        assert!(matches!(
+            r,
+            Err(Stop::Fatal(StopReason::SourceDisconnected))
+        ));
+    }
+
+    #[test]
+    fn a_failed_case_rename_is_rolled_back_to_its_old_name() {
+        let f = fixture();
+        write_file(&f.rep, "Photo.JPG.replica-sync-rename", b"x", T0);
+        let (from, aside) = (rel("Photo.JPG"), rel("Photo.JPG.replica-sync-rename"));
+        let e = SafetyError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        let stop = with_ctx(&f, |ctx| roll_back_case_rename(ctx, &from, &aside, e));
+        assert!(
+            matches!(stop, Stop::Fail(FailReason::PermissionDenied)),
+            "the second step's own error is reported"
+        );
+        assert_eq!(fs::read(f.rep.join("Photo.JPG")).unwrap(), b"x");
+        assert!(!f.rep.join("Photo.JPG.replica-sync-rename").exists());
+    }
+
+    #[test]
+    fn a_case_rename_that_cannot_be_rolled_back_says_where_the_file_is() {
+        let f = fixture();
+        // Nothing at the aside name: the roll-back rename fails too.
+        let (from, aside) = (rel("Photo.JPG"), rel("Photo.JPG.replica-sync-rename"));
+        let io_err = SafetyError::Io(io::Error::other("disk said no"));
+        let stop = with_ctx(&f, |ctx| roll_back_case_rename(ctx, &from, &aside, io_err));
+        assert!(matches!(
+            stop,
+            Stop::Fail(FailReason::Io { detail })
+                if detail == "disk said no; the file was left at Photo.JPG.replica-sync-rename"
+        ));
+        let escapes = SafetyError::Escapes(PathBuf::from("/elsewhere"));
+        let want = stranded_detail(
+            &io::Error::other(escapes.to_string()),
+            &rel("Photo.JPG.replica-sync-rename"),
+        );
+        let stop = with_ctx(&f, |ctx| roll_back_case_rename(ctx, &from, &aside, escapes));
+        assert!(matches!(stop, Stop::Fail(FailReason::Io { detail }) if detail == want));
+    }
+
+    #[test]
+    fn a_case_rename_stranded_on_a_vanished_replica_stops_the_run() {
+        let f = fixture();
+        let (from, aside) = (rel("Photo.JPG"), rel("Photo.JPG.replica-sync-rename"));
+        let stop = with_ctx(&f, |ctx| {
+            fs::remove_dir_all(&f.rep).unwrap();
+            let e = SafetyError::Io(io::Error::other("gone"));
+            roll_back_case_rename(ctx, &from, &aside, e)
+        });
+        assert!(matches!(stop, Stop::Fatal(StopReason::ReplicaDisconnected)));
     }
 
     #[cfg(unix)]
