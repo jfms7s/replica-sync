@@ -84,10 +84,11 @@ jobs:
           name: coverage-fragments
           path: .quality
         continue-on-error: true
-      - name: Code quality (report-only)
+      - name: Code quality gate
         if: ${{ !cancelled() }}
-        uses: jfms7s/eng-metrics-lab/action@961b196f18ec58c1fc42cdd0e7e000094a39f545 # v0.4.0
-        continue-on-error: true
+        uses: jfms7s/eng-metrics-lab/action@57f15dce9279b2d7c082883380d51f7b9eb723e4 # v0.5.0
+        with:
+          image: ghcr.io/jfms7s/quality-report:0.5.0@sha256:e71936c03ba63e7df2dc59178ce4cc351d95b58eecba936d5aaacb5ac4f93779
 
   app:
     strategy:
