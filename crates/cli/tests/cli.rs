@@ -141,6 +141,29 @@ fn gen_tree_makes_the_same_tree_every_time() {
     );
 }
 
+/// `--large` adds 64 MiB zero-filled files beside the small-file folders.
+#[test]
+fn gen_tree_writes_the_large_files() {
+    let t = tempfile::tempdir().unwrap();
+    let g = t.path().join("g");
+    let out = cli(&[&"gen-tree", &g, &"--files", &"2", &"--large", &"1"]);
+    assert!(out.status.success(), "{out:?}");
+    let mut names: Vec<_> = fs::read_dir(&g)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["d0000", "large-0.bin"]);
+    let big = g.join("large-0.bin");
+    let bytes = fs::read(&big).unwrap();
+    assert_eq!(bytes.len(), 64 * 1024 * 1024);
+    assert!(bytes.iter().all(|&b| b == 0));
+    assert_eq!(
+        fs::metadata(&big).unwrap().modified().unwrap(),
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn gen_tree_errors_name_the_path() {
