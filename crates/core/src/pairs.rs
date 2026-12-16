@@ -814,11 +814,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_accepts_a_pre_0_4_windows_id_for_the_same_drive() {
+    fn verify_refuses_a_win_id_that_now_reports_as_win32() {
         let (t, v) = setup();
         v.0.borrow_mut().retain(|x| x.id != "A");
         v.mount("win:0000000089abcdef", &t.path().join("diskA"));
-        let mut p = create_pair(
+        let p = create_pair(
             req(
                 &t.path().join("diskA/Photos"),
                 &t.path().join("diskB/Backup/Photos"),
@@ -827,11 +827,8 @@ mod tests {
         )
         .unwrap();
         let r = resolve(&p, 0, &v).unwrap();
-        // The same drive now reports the fallback serial with its own prefix.
         v.0.borrow_mut().retain(|x| x.id != "win:0000000089abcdef");
         v.mount("win32:89abcdef", &t.path().join("diskA"));
-        verify_source(&p, &r, &v).unwrap();
-        p.source.volume_id = "win:0000000089abcdee".into();
         assert!(matches!(
             verify_source(&p, &r, &v),
             Err(ResolveError::WrongVolume(_))

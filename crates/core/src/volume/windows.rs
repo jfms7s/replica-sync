@@ -159,8 +159,7 @@ fn file_id_id(serial: u64) -> String {
 }
 
 /// `win32:` plus the 32-bit volume serial, the fallback's own prefix so a saved
-/// id records which derivation made it. Saved as `win:` before 0.4.0;
-/// [`id_matches`] still accepts that form.
+/// id records which derivation made it.
 fn volume_serial_id(serial: u32) -> String {
     format!("win32:{serial:08x}")
 }
@@ -279,16 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_0_4_fallback_id_still_matches_the_drive() {
-        let serial = 0x89ab_cdef;
-        let saved_before = format!("win:{:016x}", u64::from(serial));
-        assert!(id_matches(&saved_before, &volume_serial_id(serial)));
-        assert!(id_matches(&volume_serial_id(serial), &saved_before));
-        assert!(!id_matches(&saved_before, &volume_serial_id(serial + 1)));
-    }
-
-    #[test]
-    fn find_matches_a_pre_0_4_fallback_id_against_each_drive() {
+    fn find_matches_an_id_against_each_drive_exactly() {
         let drives = || {
             vec![
                 (PathBuf::from(r"C:\"), Ok(file_id_id(0x0123_4567_89ab_cdef))),
@@ -296,14 +286,16 @@ mod tests {
                 (PathBuf::from(r"E:\"), Ok(volume_serial_id(0x89ab_cdef))),
             ]
         };
-        let e = Some(PathBuf::from(r"E:\"));
-        assert_eq!(first_match("win:0000000089abcdef", drives()), e);
-        assert_eq!(first_match("win32:89abcdef", drives()), e);
+        assert_eq!(
+            first_match("win32:89abcdef", drives()),
+            Some(PathBuf::from(r"E:\"))
+        );
         assert_eq!(
             first_match("win:0123456789abcdef", drives()),
             Some(PathBuf::from(r"C:\"))
         );
-        assert_eq!(first_match("win:0000000089abcdee", drives()), None);
+        assert_eq!(first_match("win:0000000089abcdef", drives()), None);
+        assert_eq!(first_match("win32:89abcdee", drives()), None);
     }
 
     #[test]
