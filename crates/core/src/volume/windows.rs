@@ -53,9 +53,7 @@ pub(crate) fn hide(path: &Path) {
     let _ = unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
 }
 
-/// Sets this thread's error mode and puts the previous one back when dropped,
-/// so `find` never leaves the caller's thread (a Tauri worker, or the main
-/// thread for sync commands) changed.
+/// Sets this thread's error mode and puts the previous one back when dropped.
 struct ThreadErrorMode(Option<THREAD_ERROR_MODE>);
 
 impl ThreadErrorMode {
@@ -158,8 +156,7 @@ fn file_id_id(serial: u64) -> String {
     format!("win:{serial:016x}")
 }
 
-/// `win32:` plus the 32-bit volume serial, the fallback's own prefix so a saved
-/// id records which derivation made it.
+/// `win32:` plus the 32-bit volume serial; its own prefix, so a saved id records its derivation.
 fn volume_serial_id(serial: u32) -> String {
     format!("win32:{serial:08x}")
 }
