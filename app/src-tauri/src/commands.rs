@@ -371,11 +371,8 @@ pub fn stop_and_close(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
         Ok(())
     })?;
     std::thread::spawn(move || {
-        // Exit anyway after the deadline: a file that never finishes (a hung
-        // drive) must not keep the app open forever, and the engine is
-        // crash-safe (an exit mid-copy leaves only temps, which the next
-        // preview plans as deletes). That run's log and last-sync record are
-        // then not written.
+        // Exit after the deadline even if a file hangs; the run's log and
+        // last-sync record are then not written.
         let deadline = Instant::now() + STOP_AND_CLOSE_DEADLINE;
         while Instant::now() < deadline {
             let busy = app

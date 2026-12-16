@@ -7,15 +7,9 @@
 # narrowing them. Keep in sync with the README and .github/workflows/mutation.yml.
 exclude_globs = [
   "app/**",
-  # Left out to keep a full run under 45 minutes locally (-j 2): run logs,
-  # the post-apply spot check, the pair store and drive identity. The engine
-  # that decides and applies changes (scan, diff, moves, plan, safety, execute,
-  # trash) is mutated in full.
   "crates/core/src/runlog.rs",
   "crates/core/src/verify.rs",
   "crates/core/src/pairs.rs",
-  # (volume/windows.rs and volume/other.rs are not built on Linux and would
-  # stay excluded even if volume/ were mutated.)
   "crates/core/src/volume/**",
 ]
 
@@ -54,10 +48,6 @@ exclude_re = [
   'crates/core/src/trash\.rs:304:',
 ]
 
-# The three app-state tree tests over 200k changes take 21 of the crate's
-# 22 seconds of tests (debug build) and only check speed; skipped for every
-# mutant so an app-state mutant costs about a second of tests, not 22. The
-# normal test run (`cargo test`, CI) still runs them.
 additional_cargo_test_args = ["--", "--skip", "200k_changes"]
 
 # A mutant gets 3x the unmutated test time before it counts as timed out.

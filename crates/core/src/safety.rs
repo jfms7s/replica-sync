@@ -199,10 +199,8 @@ mod tests {
     #[test]
     fn dangling_symlinked_parent_is_refused() {
         let d = tempfile::tempdir().unwrap();
-        // Create a symlink to a non-existent location outside the replica
         std::os::unix::fs::symlink("/outside/not-yet-created", d.path().join("Docs")).unwrap();
         let r = ReplicaRoot::new(d.path()).unwrap();
-        // The dangling symlink should be caught and refused
         assert!(matches!(
             r.target(&rel("Docs/x.txt")),
             Err(SafetyError::Escapes(_))
@@ -235,12 +233,9 @@ mod tests {
     #[test]
     fn symlink_that_stays_inside_is_allowed() {
         let d = tempfile::tempdir().unwrap();
-        // Create a real directory inside the replica
         std::fs::create_dir(d.path().join("real")).unwrap();
-        // Create a symlink inside the replica pointing to the real directory
         std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
         let r = ReplicaRoot::new(d.path()).unwrap();
-        // The symlink that stays inside should be allowed
         assert_eq!(
             r.target(&rel("alias/x.txt")).unwrap(),
             d.path().join("alias").join("x.txt")

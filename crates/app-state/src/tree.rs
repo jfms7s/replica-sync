@@ -786,8 +786,6 @@ mod tests {
         );
     }
 
-    // ---- find ----
-
     fn find_names(page: &FindPage) -> Vec<&str> {
         page.nodes.iter().map(|n| n.path.as_str()).collect()
     }

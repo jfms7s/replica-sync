@@ -74,9 +74,8 @@ mod tests {
         }
     }
 
-    /// The logs folder below 260 characters and the log file above: on Windows
-    /// `dunce` gave one a `\\?\` prefix and not the other, so a real log was
-    /// refused. Both sides now come from `safety::canonical`.
+    /// The logs folder below 260 characters and the log file above: both sides
+    /// must still compare equal.
     #[test]
     fn a_log_past_the_long_path_limit_is_still_a_log_file() {
         let t = tempfile::tempdir().unwrap();

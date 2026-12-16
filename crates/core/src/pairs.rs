@@ -125,7 +125,6 @@ impl TryFrom<PairWire> for Pair {
                 }
                 list
             }
-            // The single disk takes over the pair's own history.
             (None, Some(side)) => vec![ReplicaSide {
                 side,
                 last_sync: w.last_sync,
@@ -1266,7 +1265,6 @@ mod tests {
         assert_eq!(p.source.rel_path, rel("Users/me/Photos"));
         assert_eq!(p.replicas().len(), 1);
         assert!(p.replicas()[0].side.rel_path.is_root());
-        // The pair's own history lands on its one disk.
         assert_eq!(p.replicas()[0].last_sync.as_ref().unwrap().applied, 3);
         assert_eq!(p.replicas()[0].last_scan_files, Some(120));
         store.save().unwrap();

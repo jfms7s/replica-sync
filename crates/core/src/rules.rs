@@ -134,7 +134,6 @@ mod tests {
         use crate::reserved::{CASE_PROBE_NAME, CASE_RENAME_SUFFIX, TEMP_SUFFIX, TRASH_DIR};
         assert!(BUILTIN_PATTERNS.contains(&format!("{TRASH_DIR}/").as_str()));
         assert!(BUILTIN_PATTERNS.contains(&CASE_PROBE_NAME));
-        // The scan handles temp names itself; no rule (and no "always skipped" line) for them.
         assert!(!BUILTIN_PATTERNS.iter().any(|p| p.contains(TEMP_SUFFIX)));
 
         let r = rules(&[]);

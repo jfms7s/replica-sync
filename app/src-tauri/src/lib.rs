@@ -79,9 +79,7 @@ fn guard_close(window: &tauri::Window, event: &WindowEvent) {
         return;
     };
     let state = window.state::<AppState>();
-    // Don't wait for the session lock here: a slow restore or trash
-    // listing can hold it for a long time. (Other commands still
-    // take it on the main thread; see review-preview-commands-on-main-thread.)
+    // try_lock, never wait: a slow restore or trash listing can hold the lock.
     let applying = match state.session.try_lock() {
         Ok(guard) => Some(keep_open_for_apply(guard.as_ref())),
         Err(TryLockError::Poisoned(e)) => Some(keep_open_for_apply(e.into_inner().as_ref())),

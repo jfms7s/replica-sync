@@ -151,7 +151,7 @@ fn folder_relocation(c: &Change, case: CaseMode) -> Option<(&RelPath, &RelPath)>
         return None;
     };
     if case.key(from) == case.key(to) {
-        return None; // capital-letters-only rename
+        return None;
     }
     // Renamed in capital letters as it moved: a folder rename would
     // carry the old spelling along, so it stays a move of its own.

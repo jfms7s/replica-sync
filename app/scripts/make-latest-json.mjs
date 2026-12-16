@@ -1,7 +1,6 @@
 // Writes latest.json, the manifest the Tauri updater reads from the latest published release,
 // beside the signed installers of a release (release.yml runs it after the signing step). The
-// build makes no updater artifacts itself (it runs without the signing key), so this replaces the
-// latest.json tauri-action used to write: for each platform the updater looks up (`<os>-<arch>`),
+// build makes no updater artifacts itself (it runs without the signing key): for each platform the updater looks up (`<os>-<arch>`),
 // the url of that platform's installer in the release `<tag>` of `<owner/repo>` and the
 // signature in the installer's .sig file. The updater looks for `<os>-<arch>-<installer>` first
 // and falls back to `<os>-<arch>`, so the two plain entries serve every install.
