@@ -6,6 +6,31 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
+/// A tally of the comparisons and entries move detection visits, kept only in
+/// test builds so a test can check the work grows linearly with the input
+/// without timing it. Elsewhere `step` is an empty inline function.
+#[cfg(test)]
+mod work {
+    use std::cell::Cell;
+
+    thread_local!(static STEPS: Cell<u64> = const { Cell::new(0) });
+
+    pub fn step() {
+        STEPS.with(|s| s.set(s.get() + 1));
+    }
+
+    /// The steps counted on this thread since the last call.
+    pub fn take() -> u64 {
+        STEPS.with(|s| s.replace(0))
+    }
+}
+
+#[cfg(not(test))]
+mod work {
+    #[inline(always)]
+    pub fn step() {}
+}
+
 pub fn detect_moves(
     changes: Vec<Change>,
     source: &Snapshot,
@@ -66,8 +91,14 @@ fn bucket_candidates(changes: &[Change], case: CaseMode) -> (Buckets<'_>, Bucket
 /// The run of `sorted` (by mtime) whose mtimes match `m` within the tolerance,
 /// found by two binary searches.
 fn window(sorted: &[Candidate<'_>], m: i64) -> Range<usize> {
-    let lo = sorted.partition_point(|c| c.mtime_ns < m && !times_match(c.mtime_ns, m));
-    let hi = sorted.partition_point(|c| c.mtime_ns <= m || times_match(c.mtime_ns, m));
+    let lo = sorted.partition_point(|c| {
+        work::step();
+        c.mtime_ns < m && !times_match(c.mtime_ns, m)
+    });
+    let hi = sorted.partition_point(|c| {
+        work::step();
+        c.mtime_ns <= m || times_match(c.mtime_ns, m)
+    });
     lo..hi
 }
 
@@ -246,7 +277,10 @@ impl<'a> FolderMoves<'a> {
     fn is_rep_dir(&self, x: &RelPath) -> bool {
         self.replica
             .entries
-            .binary_search_by(|e| e.rel.cmp(x))
+            .binary_search_by(|e| {
+                work::step();
+                e.rel.cmp(x)
+            })
             .is_ok_and(|i| self.replica.entries[i].kind == Kind::Dir)
     }
 
@@ -280,6 +314,7 @@ impl<'a> FolderMoves<'a> {
             .take_while(|e| e.rel.as_str().starts_with(&prefix));
         let (mut files, mut bytes) = (0u32, 0u64);
         for e in under {
+            work::step();
             if let Carried::File(size) = self.carried(e, x, y)? {
                 files = files.checked_add(1)?;
                 bytes = bytes.checked_add(size)?;
@@ -394,6 +429,7 @@ impl PathTree {
     fn at_or_above<'a>(&'a self, p: &'a str) -> Option<&'a str> {
         let mut cur = p;
         loop {
+            work::step();
             if let Some(m) = self.0.get(cur) {
                 return Some(m.as_str());
             }
@@ -681,6 +717,35 @@ mod tests {
             })
             .count();
         assert_eq!((dir_moves, out.len()), (5_000, 5_000));
+    }
+
+    /// The steps `detect_moves` counts for `n` renamed albums.
+    fn steps_for_renamed_albums(n: usize) -> u64 {
+        let (src, rep) = renamed_albums(n);
+        let (s, r) = (snap(src), snap(rep));
+        let changes = diff(&s, &r, CaseMode::Sensitive);
+        work::take();
+        let out = detect_moves(changes, &s, &r, CaseMode::Sensitive);
+        let steps = work::take();
+        assert_eq!(out.len(), n, "every album collapses to one folder move");
+        steps
+    }
+
+    #[test]
+    fn move_detection_work_grows_linearly() {
+        // Counted work, not elapsed time, so machine load can't fail it. Eight
+        // times the albums is about 8x the work (a little more for the binary
+        // searches); a quadratic step anywhere would make it about 64x.
+        let (small, large) = (
+            steps_for_renamed_albums(500),
+            steps_for_renamed_albums(4_000),
+        );
+        assert!(small > 0, "the work counter saw no steps");
+        let ratio = large as f64 / small as f64;
+        assert!(
+            ratio < 16.0,
+            "8x the albums took {ratio:.1}x the steps ({small} -> {large})"
+        );
     }
 
     #[test]
