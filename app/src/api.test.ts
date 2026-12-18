@@ -37,6 +37,7 @@ describe('Preview commands', () => {
     const first = api.toggle('a');
     const failed = api.selectAll(true);
     const third = api.treeChildren('', 'name');
+    const applied = api.apply();
     await Promise.resolve();
     // Only the first has reached Rust; the others wait for it.
     expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual(['toggle']);
@@ -47,5 +48,10 @@ describe('Preview commands', () => {
     expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toEqual(['toggle', 'select_all', 'tree_children']);
     pending[1]('three');
     expect(await third).toBe('three');
+    // Apply starts only after the clicks made before it.
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    expect(vi.mocked(invoke).mock.calls.at(-1)?.[0]).toBe('apply');
+    pending[2](undefined);
+    await applied;
   });
 });

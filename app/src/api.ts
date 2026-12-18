@@ -127,7 +127,8 @@ interface HelpBundle { opened: boolean; folder: string }
 
 // The Preview commands run off Rust's main thread, so two quick clicks could
 // reach the session, or answer, out of order (a stale summary shown last).
-// They go one at a time, in call order, as they did on the main thread.
+// They go one at a time, in call order, as they did on the main thread;
+// Apply joins the queue so it starts only after the clicks made before it.
 let previewQueue: Promise<unknown> = Promise.resolve();
 function inOrder<T>(f: () => Promise<T>): Promise<T> {
   const next = previewQueue.then(f, f);
@@ -165,7 +166,8 @@ export const api = {
   confirmWrongFolder: () => inOrder(() => invoke<PreviewSummary>('confirm_wrong_folder')),
   /** Rust shows the save dialog and writes only where the user picks; false when cancelled. */
   savePreview: () => invoke<boolean>('save_preview'),
-  apply: () => invoke<void>('apply'),
+  /** Queued behind any Preview click still on its way, so Apply uses the selection the user last saw. */
+  apply: () => inOrder(() => invoke<void>('apply')),
   retryFailed: () => invoke<void>('retry_failed'),
   pause: () => invoke<void>('pause'),
   resume: () => invoke<void>('resume'),
