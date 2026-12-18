@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// How many run logs a bundle holds (the newest).
 pub const BUNDLE_LOGS: usize = 5;
@@ -26,6 +26,10 @@ const PREFIX: &str = "replica-sync-help-";
 /// A bundle being written. Not a bundle name, so pruning never counts or
 /// deletes one; it becomes a bundle only once it is complete.
 const PARTIAL_PREFIX: &str = ".partial-replica-sync-help-";
+/// How old a partial folder must be before the next bundle removes it as left
+/// by a crash or kill: far longer than writing a bundle takes, so a second,
+/// concurrent bundle's partial folder survives.
+const STALE_PARTIAL: Duration = Duration::from_secs(60 * 60);
 const STAMP_FORMAT: &str = "%Y-%m-%d_%H%M%S";
 const STAMP_LEN: usize = "2026-10-07_120000".len();
 
@@ -94,18 +98,72 @@ fn write_bundle_with(
     let stamp = chrono::DateTime::<chrono::Local>::from(now)
         .format(STAMP_FORMAT)
         .to_string();
-    let partial = create_partial_dir(&help, &stamp)?;
-    let done = fill_bundle(&partial, paths, session, volumes, app_version, now, create)
-        .and_then(|()| publish(&partial, &help, &stamp));
-    let bundle = match done {
-        Ok(bundle) => bundle,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&partial);
-            return Err(e.into());
-        }
-    };
+    let _ = prune_stale_partials(&help, now);
+    let partial = PartialGuard(Some(create_partial_dir(&help, &stamp)?));
+    let path = partial.path();
+    let bundle = fill_bundle(path, paths, session, volumes, app_version, now, create)
+        .and_then(|()| publish(path, &help, &stamp))?;
+    partial.disarm();
     let _ = prune_bundles(&help, &bundle);
     Ok(bundle)
+}
+
+/// The partial folder being written, removed when this is dropped unless it
+/// was disarmed: on an error and on a panic while the bundle is filled (the
+/// release profile unwinds; see the root `Cargo.toml`).
+struct PartialGuard(Option<PathBuf>);
+
+impl PartialGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("armed")
+    }
+
+    /// The folder was published under its bundle name: keep it.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Removes partial folders in `help` that a crash or kill left behind: a
+/// link with a partial name is removed itself at any age (a bundle never
+/// makes one) and never followed; anything else once its mtime is
+/// [`STALE_PARTIAL`] older than `now`. Returns how many went; one that can't
+/// be removed is left for next time.
+fn prune_stale_partials(help: &Path, now: SystemTime) -> io::Result<usize> {
+    let mut removed = 0;
+    for e in fs::read_dir(help)?.flatten() {
+        let partial = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(PARTIAL_PREFIX));
+        let path = e.path();
+        if partial && left_by_a_crash(&path, now) && remove_entry(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// A link, or anything [`STALE_PARTIAL`] older than `now` by its own mtime.
+fn left_by_a_crash(path: &Path, now: SystemTime) -> bool {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let linked = md.file_type().is_symlink() || is_reparse_point(&md);
+    linked
+        || md
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= STALE_PARTIAL)
 }
 
 fn fill_bundle(
@@ -1111,6 +1169,83 @@ mod tests {
             .map(|e| file_name(&e.unwrap().path()))
             .collect();
         assert_eq!(left, vec![file_name(&bundle)]);
+    }
+
+    fn partials_in(help: &Path) -> Vec<String> {
+        let mut left: Vec<String> = fs::read_dir(help)
+            .unwrap()
+            .map(|e| file_name(&e.unwrap().path()))
+            .filter(|n| n.starts_with(PARTIAL_PREFIX))
+            .collect();
+        left.sort();
+        left
+    }
+
+    /// A partial folder left by a crash: the next bundle removes it once it
+    /// is older than an hour, and leaves a younger one (a second bundle
+    /// still being written) alone.
+    #[test]
+    fn a_stale_partial_folder_is_removed_and_a_fresh_one_kept() {
+        let w = world();
+        fs::create_dir_all(w.help()).unwrap();
+        let stale = w.help().join(format!("{PARTIAL_PREFIX}2020-01-01_000000"));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("pairs.json"), "{}").unwrap();
+
+        // Ten minutes later: still fresh.
+        let soon = SystemTime::now() + Duration::from_secs(10 * 60);
+        write_bundle(&w.paths, None, &w.v, "1.0.0", soon).unwrap();
+        assert_eq!(partials_in(&w.help()), vec![file_name(&stale)]);
+
+        // Two hours later: stale.
+        let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        write_bundle(&w.paths, None, &w.v, "1.0.0", later).unwrap();
+        assert_eq!(partials_in(&w.help()), Vec::<String>::new());
+    }
+
+    /// A link with a partial name is never one of ours: it is removed
+    /// itself, at any age, and what it points at is untouched.
+    #[test]
+    fn a_linked_partial_is_unlinked_not_followed() {
+        let w = world();
+        fs::create_dir_all(w.help()).unwrap();
+        let outside = w.t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("x.txt"), MARKER).unwrap();
+        let link = w.help().join(format!("{PARTIAL_PREFIX}2020-01-01_000000"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        crate::testutil::junction(&link, &outside);
+
+        // `now()` is before the link was made: removed even though fresh.
+        write_bundle(&w.paths, None, &w.v, "1.0.0", now()).unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(outside.join("x.txt")).unwrap(), MARKER);
+    }
+
+    /// A panic while the bundle is filled unwinds through the drop guard,
+    /// which removes the partial folder.
+    #[test]
+    fn a_panic_while_filling_leaves_no_partial_folder() {
+        let w = world();
+        let create = |p: &Path| -> io::Result<Box<dyn Write>> {
+            if p.file_name().is_some_and(|n| n == "about.txt") {
+                panic!("crash while writing about.txt");
+            }
+            create_private(p)
+        };
+
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_bundle_with(&w.paths, None, &w.v, "1.0.0", now(), &create)
+        }));
+
+        assert!(r.is_err());
+        assert_eq!(fs::read_dir(w.help()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
