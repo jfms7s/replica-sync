@@ -102,7 +102,11 @@ export default function Trash({ pairId, pairName, replica, diskName, back, navig
       ) : runs.length === 0 ? (
         <p className="panel">{t('trash.empty')}</p>
       ) : (
-        runs.map((r) => (
+        runs.map((r) => r.refused !== null ? (
+          <section className="panel" key={r.id}>
+            <p className="muted">{formatRunId(lang, r.id)} · {t('trash.refused', { reason: r.refused })}</p>
+          </section>
+        ) : (
           <section className="panel" key={r.id}>
             <div className="row spread">
               <button className="link" disabled={busy} onClick={() => void expand(r.id)}>

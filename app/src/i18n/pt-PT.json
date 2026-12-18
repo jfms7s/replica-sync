@@ -160,6 +160,7 @@
   "trash.reason.replaced": "versão anterior",
   "trash.nothingRecorded": "Nada neste lixo tem registo, por isso não há nada a recuperar aqui.",
   "trash.restored": "Recuperados: {count}",
+  "trash.refused": "Não é possível abrir este lixo: {reason}. Os ficheiros continuam na pasta .sync-trash do disco.",
 
   "settings.title": "Definições",
   "settings.language": "Idioma",

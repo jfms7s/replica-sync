@@ -160,6 +160,7 @@
   "trash.reason.replaced": "older version",
   "trash.nothingRecorded": "Nothing in this run is recorded, so there is nothing to restore here.",
   "trash.restored": "Restored: {count}",
+  "trash.refused": "Can't open this trash run: {reason}. Its files are still in the .sync-trash folder on the disk.",
 
   "settings.title": "Settings",
   "settings.language": "Language",

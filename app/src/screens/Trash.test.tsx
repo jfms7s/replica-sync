@@ -18,7 +18,7 @@ const runId = '2026-10-07_143200';
 describe('Trash', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(api.trashRuns).mockResolvedValue([{ id: runId, files: 2, bytes: 2048, unrecorded: 1 }]);
+    vi.mocked(api.trashRuns).mockResolvedValue([{ id: runId, files: 2, bytes: 2048, unrecorded: 1, refused: null }]);
     vi.mocked(api.trashContents).mockResolvedValue({
       items: [{ path: 'a.txt', size: 1024, mtime_ns: 0, reason: 'deleted' }],
       unrecorded: ['lost.bin'],
@@ -49,6 +49,19 @@ describe('Trash', () => {
     expect(api.emptyRun).not.toHaveBeenCalled();
     await userEvent.click(screen.getAllByRole('button', { name: 'Empty' }).at(-1)!);
     expect(api.emptyRun).toHaveBeenCalledWith('p1', undefined, runId);
+  });
+
+  it('lists a refused run with its reason and no actions, next to a good one', async () => {
+    vi.mocked(api.trashRuns).mockResolvedValue([
+      { id: runId, files: 2, bytes: 2048, unrecorded: 1, refused: null },
+      { id: '2026-10-06_120000', files: 0, bytes: 0, unrecorded: 0, refused: 'trash run 2026-10-06_120000 is a link' },
+    ]);
+    show();
+    const reason = await screen.findByText(/Can't open this trash run: trash run 2026-10-06_120000 is a link/);
+    const refused = reason.closest('section')!;
+    expect(within(refused).queryByRole('button')).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Restore all' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: 'Empty' })).toHaveLength(1);
   });
 
   it('goes back to the pairs list by default', async () => {
