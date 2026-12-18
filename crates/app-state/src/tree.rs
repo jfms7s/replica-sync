@@ -117,6 +117,14 @@ struct Row {
     idx: usize,
 }
 
+/// The result of [`PlanTree::toggle`]: which changes (as indices into
+/// `plan.changes`) it ticked (`on`) or unticked.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Flipped {
+    pub on: bool,
+    pub idxs: Vec<usize>,
+}
+
 /// The plan's change indexes in tree order, so each folder's rows are one
 /// contiguous range.
 pub struct PlanTree {
@@ -359,20 +367,25 @@ impl PlanTree {
         }
     }
 
-    pub fn toggle(&self, plan: &Plan, path: &RelPath, sel: &mut HashSet<ChangeId>) {
+    /// Ticks every actionable change under `path`, or unticks them all when
+    /// all are ticked already. Returns the changes whose tick flipped, so the
+    /// caller can keep running totals without a recount.
+    pub fn toggle(&self, plan: &Plan, path: &RelPath, sel: &mut HashSet<ChangeId>) -> Flipped {
         let (lo, hi) = self.range(plan, path);
-        let ids: Vec<ChangeId> = self.rows[lo..hi]
+        let idxs: Vec<usize> = self.rows[lo..hi]
             .iter()
-            .filter(|r| Self::actionable(plan, r.idx))
-            .map(|r| plan.changes[r.idx].id)
+            .map(|r| r.idx)
+            .filter(|&i| Self::actionable(plan, i))
             .collect();
-        if ids.iter().all(|id| sel.contains(id)) {
-            for id in &ids {
-                sel.remove(id);
-            }
-        } else {
-            sel.extend(ids);
-        }
+        let on = !idxs.iter().all(|&i| sel.contains(&plan.changes[i].id));
+        let idxs = idxs
+            .into_iter()
+            .filter(|&i| {
+                let id = plan.changes[i].id;
+                if on { sel.insert(id) } else { sel.remove(&id) }
+            })
+            .collect();
+        Flipped { on, idxs }
     }
 
     pub fn folders_with_deletes(&self, plan: &Plan) -> Vec<RelPath> {
@@ -730,6 +743,31 @@ mod tests {
             s.nodes.sort_by(|a, b| a.name.cmp(&b.name));
             assert_eq!(n, s);
         }
+    }
+
+    #[test]
+    fn toggle_reports_exactly_the_changes_it_flipped() {
+        let (plan, tree) = fixture();
+        let mut sel = plan.actionable_ids();
+        let under_a = |idxs: &[usize]| -> Vec<String> {
+            let mut v: Vec<String> = idxs
+                .iter()
+                .map(|&i| plan.changes[i].change.path().as_str().to_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let off = tree.toggle(&plan, &rel("a/b"), &mut sel);
+        assert!(!off.on);
+        assert_eq!(under_a(&off.idxs), ["a/b/1.txt", "a/b/2.txt"]);
+        // "a" is mixed now, so it ticks, and reports only the two it ticked.
+        let on = tree.toggle(&plan, &rel("a"), &mut sel);
+        assert!(on.on);
+        assert_eq!(under_a(&on.idxs), ["a/b/1.txt", "a/b/2.txt"]);
+        // The skipped link is never reported.
+        let root = tree.toggle(&plan, &RelPath::root(), &mut sel);
+        assert!(!root.on && sel.is_empty());
+        assert_eq!(root.idxs.len(), plan.actionable_ids().len());
     }
 
     #[test]
