@@ -1,7 +1,8 @@
 name: bench
 on:
   schedule:
-    - cron: "0 3 * * *"
+    # Weekly, Monday 03:00 UTC; run it by hand from the Actions tab any time.
+    - cron: "0 3 * * 1"
   workflow_dispatch:
 
 permissions:
