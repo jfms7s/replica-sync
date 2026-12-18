@@ -86,7 +86,7 @@ jobs:
         continue-on-error: true
       - name: Code quality gate
         if: ${{ !cancelled() }}
-        uses: jfms7s/eng-metrics-lab/action@57f15dce9279b2d7c082883380d51f7b9eb723e4 # v0.5.0
+        uses: jfms7s/eng-metrics-lab/action@113dbb9824f7101fd4e28303169f4235d8993f2e # v0.6.0
         with:
           image: ghcr.io/jfms7s/quality-report:0.5.0@sha256:e71936c03ba63e7df2dc59178ce4cc351d95b58eecba936d5aaacb5ac4f93779
 
