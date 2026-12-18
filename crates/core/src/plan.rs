@@ -123,18 +123,36 @@ pub fn build_plan(mut changes: Vec<Change>, case: CaseMode) -> Result<Plan, Plan
     Ok(Plan { changes, totals })
 }
 
+impl Totals {
+    /// The count `c` adds to, for [`Totals::add`] and [`Totals::remove`].
+    fn count_mut(&mut self, c: &Change) -> &mut usize {
+        match c {
+            Change::Create { .. } => &mut self.creates,
+            Change::Update { .. } => &mut self.updates,
+            Change::Move { .. } => &mut self.moves,
+            Change::Delete { .. } => &mut self.deletes,
+            Change::MkDir { .. } | Change::RmDir { .. } => &mut self.folders,
+            Change::Skipped { .. } => &mut self.skipped,
+        }
+    }
+
+    pub fn add(&mut self, c: &Change) {
+        *self.count_mut(c) += 1;
+        self.bytes_to_copy += c.bytes_to_copy();
+    }
+
+    /// Undoes an earlier [`Totals::add`] of the same change.
+    pub fn remove(&mut self, c: &Change) {
+        let n = self.count_mut(c);
+        *n = n.saturating_sub(1);
+        self.bytes_to_copy = self.bytes_to_copy.saturating_sub(c.bytes_to_copy());
+    }
+}
+
 pub fn totals<'a>(changes: impl Iterator<Item = &'a Change>) -> Totals {
     let mut t = Totals::default();
     for c in changes {
-        match c {
-            Change::Create { .. } => t.creates += 1,
-            Change::Update { .. } => t.updates += 1,
-            Change::Move { .. } => t.moves += 1,
-            Change::Delete { .. } => t.deletes += 1,
-            Change::MkDir { .. } | Change::RmDir { .. } => t.folders += 1,
-            Change::Skipped { .. } => t.skipped += 1,
-        }
-        t.bytes_to_copy += c.bytes_to_copy();
+        t.add(c);
     }
     t
 }
@@ -169,12 +187,20 @@ pub fn mass_change_guard(
     let affected = plan
         .changes
         .iter()
-        .filter(|p| {
-            approved.contains(&p.id)
-                && !is_leftover_delete(&p.change)
-                && matches!(p.change, Change::Delete { .. } | Change::Update { .. })
-        })
+        .filter(|p| approved.contains(&p.id) && counts_toward_guard(&p.change))
         .count() as u64;
+    guard_for(affected, replica_files, first_sync)
+}
+
+/// Whether an approved `c` counts as deleting or replacing a replica file for
+/// [`mass_change_guard`]. A leftover temp delete doesn't.
+pub fn counts_toward_guard(c: &Change) -> bool {
+    !is_leftover_delete(c) && matches!(c, Change::Delete { .. } | Change::Update { .. })
+}
+
+/// [`mass_change_guard`] from an `affected` count kept elsewhere (the app keeps
+/// it up to date as the selection changes).
+pub fn guard_for(affected: u64, replica_files: u64, first_sync: bool) -> Option<GuardWarning> {
     (replica_files > 0 && affected * 2 > replica_files).then_some(GuardWarning {
         affected,
         replica_files,
@@ -290,6 +316,27 @@ mod tests {
             .collect();
         assert_eq!(selected_totals(&plan, &only_a).bytes_to_copy, 10);
         assert_eq!(plan.actionable_ids().len(), 4);
+    }
+
+    #[test]
+    fn totals_remove_undoes_add_for_every_kind() {
+        let changes = [
+            create("a", 10),
+            delete("c"),
+            Change::MkDir { path: rel("d") },
+            Change::RmDir { path: rel("e") },
+        ];
+        let mut t = totals(changes.iter());
+        assert_eq!(
+            (t.creates, t.deletes, t.folders, t.bytes_to_copy),
+            (1, 1, 2, 10)
+        );
+        for c in &changes {
+            t.remove(c);
+        }
+        assert_eq!(t, Totals::default());
+        t.remove(&create("a", 10));
+        assert_eq!(t, Totals::default(), "removing from zero never wraps");
     }
 
     #[test]

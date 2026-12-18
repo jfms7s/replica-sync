@@ -125,6 +125,17 @@ export interface TrashRunContents { items: TrashItem[]; unrecorded: RelPath[]; b
 /** A written support bundle: `opened` is false when the file manager could not show it; `folder` is relative to the app data folder. */
 interface HelpBundle { opened: boolean; folder: string }
 
+// The Preview commands run off Rust's main thread, so two quick clicks could
+// reach the session, or answer, out of order (a stale summary shown last).
+// They go one at a time, in call order, as they did on the main thread;
+// Apply joins the queue so it starts only after the clicks made before it.
+let previewQueue: Promise<unknown> = Promise.resolve();
+function inOrder<T>(f: () => Promise<T>): Promise<T> {
+  const next = previewQueue.then(f, f);
+  previewQueue = next.catch(() => undefined);
+  return next;
+}
+
 export const api = {
   startupStatus: () => invoke<void>('startup_status'),
   /** Whether a scan or an apply is running. */
@@ -145,16 +156,18 @@ export const api = {
   removeReplica: (id: string, replica: number) => invoke<Pair>('remove_replica', { id, replica }),
   startScan: (id: string, replica?: number) => invoke<void>('start_scan', { id, replica }),
   cancelScan: () => invoke<void>('cancel_scan'),
-  previewSummary: () => invoke<PreviewSummary>('preview_summary'),
+  previewSummary: () => inOrder(() => invoke<PreviewSummary>('preview_summary')),
   treeFind: (query: string, limit: number) => invoke<FindPage>('tree_find', { query, limit }),
-  treeChildren: (path: RelPath, order: SortOrder) => invoke<ChildrenPage>('tree_children', { path, order }),
+  treeChildren: (path: RelPath, order: SortOrder) =>
+    inOrder(() => invoke<ChildrenPage>('tree_children', { path, order })),
   deleteFolders: (limit: number) => invoke<RelPath[]>('delete_folders', { limit }),
-  toggle: (path: RelPath) => invoke<PreviewSummary>('toggle', { path }),
-  selectAll: (on: boolean) => invoke<PreviewSummary>('select_all', { on }),
-  confirmWrongFolder: () => invoke<PreviewSummary>('confirm_wrong_folder'),
+  toggle: (path: RelPath) => inOrder(() => invoke<PreviewSummary>('toggle', { path })),
+  selectAll: (on: boolean) => inOrder(() => invoke<PreviewSummary>('select_all', { on })),
+  confirmWrongFolder: () => inOrder(() => invoke<PreviewSummary>('confirm_wrong_folder')),
   /** Rust shows the save dialog and writes only where the user picks; false when cancelled. */
   savePreview: () => invoke<boolean>('save_preview'),
-  apply: () => invoke<void>('apply'),
+  /** Queued behind any Preview click still on its way, so Apply uses the selection the user last saw. */
+  apply: () => inOrder(() => invoke<void>('apply')),
   retryFailed: () => invoke<void>('retry_failed'),
   pause: () => invoke<void>('pause'),
   resume: () => invoke<void>('resume'),

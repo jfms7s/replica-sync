@@ -5,15 +5,15 @@
 use crate::error::AppError;
 use crate::paths::AppPaths;
 use crate::settings::{MAX_BACKUP_AGE_DAYS, Settings, backup_age_is_valid};
-use crate::tree::{ChildrenPage, FindPage, PlanTree, SortOrder};
+use crate::tree::{ChildrenPage, FindPage, Flipped, PlanTree, SortOrder};
 use replica_sync_core::execute::{
     Control, DRIVE_CHECK_EVERY, DriveCheck, ExecContext, Progress, RunReport, execute,
 };
 use replica_sync_core::model::CaseMode;
-use replica_sync_core::model::{RelPath, SideKind};
+use replica_sync_core::model::{Change, RelPath, SideKind};
 use replica_sync_core::pairs::{self, LastSync, NewPair, Pair, PairStore, ResolveError, Resolved};
 use replica_sync_core::plan::{
-    ChangeId, GuardWarning, Totals, mass_change_guard, selected_totals, space_shortfall,
+    ChangeId, GuardWarning, Plan, Totals, counts_toward_guard, guard_for, space_shortfall,
 };
 use replica_sync_core::reason::StopReason;
 use replica_sync_core::rules::{BUILTIN_PATTERNS, SkipRules};
@@ -152,6 +152,11 @@ struct Current {
     prepared: Arc<Prepared>,
     tree: PlanTree,
     selection: HashSet<ChangeId>,
+    /// What `selection` adds up to, kept in step with it so a summary never
+    /// walks the plan.
+    running: Running,
+    /// The plan holds nothing but skipped changes ("Already in sync").
+    is_empty: bool,
     first_sync: bool,
     /// Free space on the replica at scan time; `None` when it couldn't be read.
     free_space: Option<u64>,
@@ -162,6 +167,45 @@ struct Current {
     guard_confirmed_for: Option<u64>,
     delete_folders: Vec<RelPath>,
     last_report: Option<RunReport>,
+}
+
+/// The selection's totals and how many of its changes count toward the
+/// mass-change guard, updated per flipped change instead of recounted.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Running {
+    totals: Totals,
+    guard_affected: u64,
+}
+
+impl Running {
+    fn count(plan: &Plan, selection: &HashSet<ChangeId>) -> Self {
+        let mut r = Running::default();
+        for p in plan.changes.iter().filter(|p| selection.contains(&p.id)) {
+            r.add(&p.change);
+        }
+        r
+    }
+
+    fn add(&mut self, c: &Change) {
+        self.totals.add(c);
+        self.guard_affected += u64::from(counts_toward_guard(c));
+    }
+
+    fn remove(&mut self, c: &Change) {
+        self.totals.remove(c);
+        self.guard_affected -= u64::from(counts_toward_guard(c));
+    }
+
+    fn apply(&mut self, plan: &Plan, flipped: &Flipped) {
+        for &i in &flipped.idxs {
+            let c = &plan.changes[i].change;
+            if flipped.on {
+                self.add(c)
+            } else {
+                self.remove(c)
+            }
+        }
+    }
 }
 
 pub struct ScanJob {
@@ -581,6 +625,8 @@ impl Session {
         let tree = PlanTree::new(&prepared.plan);
         let delete_folders = tree.folders_with_deletes(&prepared.plan);
         let selection = prepared.plan.actionable_ids();
+        let running = Running::count(&prepared.plan, &selection);
+        let is_empty = prepared.plan.is_empty();
         self.current = Some(Current {
             pair_id: job.pair_id,
             replica: job.replica,
@@ -589,6 +635,8 @@ impl Session {
             prepared: Arc::new(prepared),
             tree,
             selection,
+            running,
+            is_empty,
             first_sync,
             free_space,
             warnings,
@@ -615,7 +663,7 @@ impl Session {
         let c = self.current()?;
         let pair = self.pair(&c.pair_id)?;
         let plan = &c.prepared.plan;
-        let selected = selected_totals(plan, &c.selection);
+        let selected = c.running.totals.clone();
         let mut warnings = c.warnings.clone();
         let free_space = match volume::free_space(&c.resolved.replica_root) {
             Ok(free) => Some(free),
@@ -627,7 +675,11 @@ impl Session {
             }
         };
         let shortfall = free_space.and_then(|free| space_shortfall(selected.bytes_to_copy, free));
-        let guard = mass_change_guard(plan, &c.selection, c.prepared.replica.files, c.first_sync);
+        let guard = guard_for(
+            c.running.guard_affected,
+            c.prepared.replica.files,
+            c.first_sync,
+        );
         Ok(PreviewSummary {
             pair_id: c.pair_id.clone(),
             pair_name: pair.name.clone(),
@@ -635,7 +687,7 @@ impl Session {
             selected,
             selected_count: c.selection.len(),
             actionable_count: plan.changes.len() - plan.totals.skipped,
-            is_empty: plan.is_empty(),
+            is_empty: c.is_empty,
             guard_confirmed: guard
                 .as_ref()
                 .zip(c.guard_confirmed_for)
@@ -690,7 +742,8 @@ impl Session {
     pub fn toggle(&mut self, path: &RelPath) -> Result<PreviewSummary, AppError> {
         self.ensure_idle()?;
         let c = self.current_mut()?;
-        c.tree.toggle(&c.prepared.plan, path, &mut c.selection);
+        let flipped = c.tree.toggle(&c.prepared.plan, path, &mut c.selection);
+        c.running.apply(&c.prepared.plan, &flipped);
         self.summary()
     }
 
@@ -702,6 +755,7 @@ impl Session {
         } else {
             HashSet::new()
         };
+        c.running = Running::count(&c.prepared.plan, &c.selection);
         self.summary()
     }
 
@@ -1538,6 +1592,61 @@ mod tests {
         let all = w.s.select_all(true).unwrap();
         assert_eq!(all.selected_count, scanned.actionable_count);
         assert_eq!(w.s.find("img_2400", 200).unwrap().nodes[0].tick, Tick::On);
+    }
+
+    /// The summary's running totals and guard count must always equal a full
+    /// recount of the selection: `begin_apply` trusts them for the guard and
+    /// the space check.
+    #[test]
+    fn running_totals_match_a_full_recount_after_toggles_and_select_all() {
+        use replica_sync_core::plan::{mass_change_guard, selected_totals};
+        let mut w = world();
+        for d in ["A", "A/deep", "B"] {
+            for i in 0..3 {
+                write(&w.src(), &format!("{d}/new{i}.txt"), b"source");
+                write(&w.src(), &format!("{d}/same{i}.txt"), b"longer source");
+                write(&w.rep(), &format!("{d}/same{i}.txt"), b"old");
+                write(&w.rep(), &format!("{d}/gone{i}.txt"), b"g");
+            }
+        }
+        write(&w.rep(), "C/only-here.txt", b"c");
+        let scanned = w.scan();
+        assert!(scanned.guard.is_some(), "the fixture trips the guard");
+        let check = |w: &World, step: &str| {
+            let c = w.s.current.as_ref().unwrap();
+            let plan = &c.prepared.plan;
+            assert_eq!(c.running, Running::count(plan, &c.selection), "{step}");
+            let s = w.s.summary().unwrap();
+            assert_eq!(s.selected, selected_totals(plan, &c.selection), "{step}");
+            let full =
+                mass_change_guard(plan, &c.selection, c.prepared.replica.files, c.first_sync);
+            assert_eq!(s.guard, full, "{step}");
+        };
+        check(&w, "after the scan");
+        for path in [
+            "A/deep",
+            "A",
+            "A/deep",
+            "B/new1.txt",
+            "",
+            "B",
+            "",
+            "C",
+            "A/same0.txt",
+            "",
+        ] {
+            w.s.toggle(&RelPath::new(path).unwrap_or_else(|_| RelPath::root()))
+                .unwrap();
+            check(&w, &format!("after toggling {path:?}"));
+        }
+        w.s.select_all(false).unwrap();
+        check(&w, "after select_all(false)");
+        assert_eq!(w.s.summary().unwrap().selected, Totals::default());
+        w.s.toggle(&RelPath::new("B").unwrap()).unwrap();
+        check(&w, "after ticking B alone");
+        w.s.select_all(true).unwrap();
+        check(&w, "after select_all(true)");
+        assert_eq!(w.s.summary().unwrap().selected, scanned.selected);
     }
 
     #[test]

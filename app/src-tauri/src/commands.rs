@@ -224,9 +224,12 @@ pub fn cancel_scan(state: State<'_, AppState>) -> Res<()> {
     })
 }
 
+// The Preview commands below run off the main thread: on a 1M-change plan a
+// root toggle or a root children walk takes long enough to freeze the window.
+
 #[tauri::command]
-pub fn preview_summary(state: State<'_, AppState>) -> Res<PreviewSummary> {
-    with_session(&state, |s| s.summary())
+pub async fn preview_summary(app: AppHandle) -> Res<PreviewSummary> {
+    blocking(&app, |st| with_session(st, |s| s.summary())).await
 }
 
 fn rel(path: &str) -> Res<RelPath> {
@@ -237,13 +240,12 @@ fn rel(path: &str) -> Res<RelPath> {
 }
 
 #[tauri::command]
-pub fn tree_children(
-    state: State<'_, AppState>,
-    path: String,
-    order: SortOrder,
-) -> Res<ChildrenPage> {
+pub async fn tree_children(app: AppHandle, path: String, order: SortOrder) -> Res<ChildrenPage> {
     let folder = rel(&path)?;
-    with_session(&state, |s| s.children(&folder, order))
+    blocking(&app, move |st| {
+        with_session(st, |s| s.children(&folder, order))
+    })
+    .await
 }
 
 /// Looks a name up in the whole plan, off the main thread: it may scan every change.
@@ -258,19 +260,19 @@ pub fn delete_folders(state: State<'_, AppState>, limit: usize) -> Res<Vec<RelPa
 }
 
 #[tauri::command]
-pub fn toggle(state: State<'_, AppState>, path: String) -> Res<PreviewSummary> {
+pub async fn toggle(app: AppHandle, path: String) -> Res<PreviewSummary> {
     let p = rel(&path)?;
-    with_session(&state, |s| s.toggle(&p))
+    blocking(&app, move |st| with_session(st, |s| s.toggle(&p))).await
 }
 
 #[tauri::command]
-pub fn select_all(state: State<'_, AppState>, on: bool) -> Res<PreviewSummary> {
-    with_session(&state, |s| s.select_all(on))
+pub async fn select_all(app: AppHandle, on: bool) -> Res<PreviewSummary> {
+    blocking(&app, move |st| with_session(st, |s| s.select_all(on))).await
 }
 
 #[tauri::command]
-pub fn confirm_wrong_folder(state: State<'_, AppState>) -> Res<PreviewSummary> {
-    with_session(&state, |s| s.confirm_guard())
+pub async fn confirm_wrong_folder(app: AppHandle) -> Res<PreviewSummary> {
+    blocking(&app, |st| with_session(st, |s| s.confirm_guard())).await
 }
 
 /// "Save preview": shows the save dialog from Rust and writes the open
