@@ -917,13 +917,13 @@ mod tests {
         assert_eq!(w.run_id(), Some("2026-10-07_120000-2"));
     }
 
-    #[test]
-    fn manifest_replay_is_linear_and_keeps_manifest_order() {
-        let d = tempfile::tempdir().unwrap();
-        let run = d.path().join("run");
+    /// A run folder whose manifest trashes `n` files and then restores every
+    /// fifth one.
+    fn run_with_manifest(parent: &Path, n: usize) -> PathBuf {
+        let run = parent.join(format!("run-{n}"));
         fs::create_dir(&run).unwrap();
         let mut text = String::new();
-        for i in 0..50_000 {
+        for i in 0..n {
             let item = ManifestLine::Item(TrashItem {
                 path: rel(&format!("d/f{i}.bin")),
                 size: 1,
@@ -933,7 +933,7 @@ mod tests {
             text.push_str(&serde_json::to_string(&item).unwrap());
             text.push('\n');
         }
-        for i in (0..50_000).step_by(5) {
+        for i in (0..n).step_by(5) {
             let line = ManifestLine::Restored {
                 restored: rel(&format!("d/f{i}.bin")),
             };
@@ -941,16 +941,43 @@ mod tests {
             text.push('\n');
         }
         fs::write(run.join(MANIFEST), text).unwrap();
-        let started = std::time::Instant::now();
-        let items = read_manifest(&run).unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(items.len(), 40_000);
+        run
+    }
+
+    #[test]
+    fn manifest_replay_keeps_manifest_order() {
+        let d = tempfile::tempdir().unwrap();
+        let items = read_manifest(&run_with_manifest(d.path(), 50)).unwrap();
+        assert_eq!(items.len(), 40);
         assert_eq!(items[0].path, rel("d/f1.bin"));
         assert_eq!(items[3].path, rel("d/f4.bin"));
         assert_eq!(items[4].path, rel("d/f6.bin"));
+    }
+
+    #[test]
+    fn manifest_replay_scales_linearly() {
+        // Compares two sizes on the same machine instead of a fixed deadline,
+        // so a loaded host slows both and the ratio holds. The best of three
+        // runs drops a one-off stall. 16x the lines is about 17x the time today
+        // (one sort), up to about 40x on a host at twice its core count; a
+        // quadratic replay would be about 256x.
+        let d = tempfile::tempdir().unwrap();
+        let fastest = |n: usize| {
+            let run = run_with_manifest(d.path(), n);
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert_eq!(read_manifest(&run).unwrap().len(), n - n / 5);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (fastest(2_500), fastest(40_000));
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
         assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "replay took {elapsed:?}"
+            ratio < 64.0,
+            "16x the lines took {ratio:.1}x the time ({small:?} -> {large:?})"
         );
     }
 
