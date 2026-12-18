@@ -367,6 +367,10 @@ pub struct TrashRunInfo {
     pub files: usize,
     pub bytes: u64,
     pub unrecorded: usize,
+    /// Why this run can't be opened (it, its `files` folder or its manifest is
+    /// a link, or its manifest can't be read). A refused run is still listed so
+    /// one bad run doesn't hide the others; every operation on it stays refused.
+    pub refused: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -587,13 +591,25 @@ pub fn list_runs(replica_root: &Path) -> io::Result<Vec<TrashRunInfo>> {
         // Counts come from the manifest alone, so the list costs one small read
         // per run instead of a walk of every trashed file. Files that got into
         // a run without a manifest line show up in `run_contents` (`unrecorded`).
-        let items = read_manifest(&run_paths(replica_root, &id)?.run)?;
-        runs.push(TrashRunInfo {
-            files: items.len(),
-            bytes: items.iter().map(|i| i.size).sum(),
-            unrecorded: 0,
-            id,
-        });
+        // A run that can't be opened is listed as refused rather than failing
+        // the whole list, so the other runs can still be restored.
+        let info = match run_paths(replica_root, &id).and_then(|p| read_manifest(&p.run)) {
+            Ok(items) => TrashRunInfo {
+                files: items.len(),
+                bytes: items.iter().map(|i| i.size).sum(),
+                unrecorded: 0,
+                refused: None,
+                id,
+            },
+            Err(e) => TrashRunInfo {
+                files: 0,
+                bytes: 0,
+                unrecorded: 0,
+                refused: Some(e.to_string()),
+                id,
+            },
+        };
+        runs.push(info);
     }
     runs.sort_by(|a, b| run_order(&b.id).cmp(&run_order(&a.id)));
     Ok(runs)
@@ -1000,7 +1016,8 @@ mod tests {
                 id: STAMP.into(),
                 files: 1,
                 bytes: 3,
-                unrecorded: 0
+                unrecorded: 0,
+                refused: None,
             }]
         );
         let c = run_contents(d.path(), STAMP).unwrap();
@@ -1394,6 +1411,69 @@ mod tests {
         e.kind() == io::ErrorKind::InvalidInput && e.to_string().ends_with("is a link")
     }
 
+    /// `list_runs` still lists the run at `STAMP`, marked refused as a link, with
+    /// no counts read through the link.
+    fn assert_listed_as_refused_link(replica: &Path) {
+        let runs = list_runs(replica).unwrap();
+        let run = runs.iter().find(|r| r.id == STAMP).unwrap();
+        assert!(run.refused.as_deref().unwrap().ends_with("is a link"));
+        assert_eq!((run.files, run.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_linked_run_does_not_hide_the_good_runs() {
+        let o = outside_run();
+        let d = tempfile::tempdir().unwrap();
+        write_file(d.path(), "x.txt", b"abc", T0);
+        let good = "2026-10-08_120000";
+        let mut w = TrashWriter::new(d.path(), good.into());
+        w.move_in(&rel("x.txt"), 3, ns(T0), TrashReason::Deleted)
+            .unwrap();
+        let (target, link) = (
+            o.path().join(TRASH_DIR).join(STAMP),
+            d.path().join(TRASH_DIR).join(STAMP),
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        crate::testutil::junction(&link, &target);
+        let runs = list_runs(d.path()).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0],
+            TrashRunInfo {
+                id: good.into(),
+                files: 1,
+                bytes: 3,
+                unrecorded: 0,
+                refused: None,
+            }
+        );
+        assert_listed_as_refused_link(d.path());
+        restore(d.path(), good, &[rel("x.txt")], OnConflict::Refuse).unwrap();
+        assert_eq!(fs::read(d.path().join("x.txt")).unwrap(), b"abc");
+        assert_eq!(fs::read(outside_secret(o.path())).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_listed_as_refused() {
+        let d = tempfile::tempdir().unwrap();
+        write_file(d.path(), "x.txt", b"abc", T0);
+        trash_one(d.path(), "x.txt", TrashReason::Deleted);
+        let bad = "2026-10-06_120000";
+        // A manifest that is a folder can't be read as text on any OS.
+        fs::create_dir_all(d.path().join(TRASH_DIR).join(bad).join(MANIFEST)).unwrap();
+        let runs = list_runs(d.path()).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            (runs[0].id.as_str(), runs[0].refused.as_deref()),
+            (STAMP, None)
+        );
+        assert_eq!(runs[1].id, bad);
+        assert!(runs[1].refused.is_some());
+        assert!(run_contents(d.path(), bad).is_err());
+    }
+
     /// A real trash run holding `secret.txt`, in a replica outside the one under test.
     fn outside_run() -> tempfile::TempDir {
         let o = tempfile::tempdir().unwrap();
@@ -1429,7 +1509,7 @@ mod tests {
         )
         .unwrap();
         assert!(is_run_link_err(&run_contents(d.path(), STAMP).unwrap_err()));
-        assert!(is_run_link_err(&list_runs(d.path()).unwrap_err()));
+        assert_listed_as_refused_link(d.path());
         assert!(matches!(
             restore(d.path(), STAMP, &[rel("secret.txt")], OnConflict::Refuse),
             Err(RestoreError::Io(e)) if is_run_link_err(&e)
@@ -1477,7 +1557,7 @@ mod tests {
             Err(RestoreError::Io(e)) if is_run_link_err(&e)
         ));
         assert!(is_run_link_err(&run_contents(d.path(), STAMP).unwrap_err()));
-        assert!(is_run_link_err(&list_runs(d.path()).unwrap_err()));
+        assert_listed_as_refused_link(d.path());
         assert!(is_run_link_err(&files_dir(d.path(), STAMP).unwrap_err()));
         assert_eq!(fs::read(outside_secret(o.path())).unwrap(), b"abc");
         assert!(

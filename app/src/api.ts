@@ -117,7 +117,8 @@ export interface RunView {
 }
 export interface JobDone<T> { ok: T | null; error: AppError | null }
 
-export interface TrashRunInfo { id: string; files: number; bytes: number; unrecorded: number }
+/** `refused` says why the run can't be opened (a link, an unreadable manifest); such a run is listed but every action on it is refused. */
+export interface TrashRunInfo { id: string; files: number; bytes: number; unrecorded: number; refused: string | null }
 export interface TrashItem { path: RelPath; size: number; mtime_ns: number; reason: 'deleted' | 'replaced' }
 export interface TrashRunContents { items: TrashItem[]; unrecorded: RelPath[]; bytes: number }
 

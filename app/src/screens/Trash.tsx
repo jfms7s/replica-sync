@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useState } from 'react';
 import type { Navigate, Screen } from '../App';
 import { api, type TrashRunContents, type TrashRunInfo } from '../api';
 import Modal from '../components/Modal';
@@ -102,7 +102,11 @@ export default function Trash({ pairId, pairName, replica, diskName, back, navig
       ) : runs.length === 0 ? (
         <p className="panel">{t('trash.empty')}</p>
       ) : (
-        runs.map((r) => (
+        runs.map((r) => r.refused !== null ? (
+          <section className="panel" key={r.id}>
+            <p className="muted">{formatRunId(lang, r.id)} · {t('trash.refused', { reason: r.refused })}</p>
+          </section>
+        ) : (
           <section className="panel" key={r.id}>
             <div className="row spread">
               <button className="link" disabled={busy} onClick={() => void expand(r.id)}>
@@ -116,34 +120,9 @@ export default function Trash({ pairId, pairName, replica, diskName, back, navig
               </div>
             </div>
             {open === r.id && contents && (
-              <div>
-                <ul>
-                  {contents.items.map((i) => (
-                    <li key={i.path}>
-                      <label className="row" style={{ flexDirection: 'row' }}>
-                        <input type="checkbox" aria-label={i.path} checked={picked.has(i.path)}
-                          onChange={(e) => setPicked((prev) => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(i.path); else next.delete(i.path);
-                            return next;
-                          })} />
-                        {i.path} <span className="muted">· {t(i.reason === 'deleted' ? 'trash.reason.deleted' : 'trash.reason.replaced')} · {formatBytes(lang, i.size)}</span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-                {contents.unrecorded.length > 0 && (
-                  <p className="muted">
-                    {t('trash.unrecorded')}: {contents.unrecorded.join(', ')}{' '}
-                    <button className="link" onClick={() => { setMessage(null); api.openTrashRun(pairId, replica, r.id).catch(fail); }}>
-                      {t('trash.openFolder')}
-                    </button>
-                  </p>
-                )}
-                <button disabled={busy || picked.size === 0} onClick={() => void restore(r.id, [...picked], false)}>
-                  {t('trash.restoreSelected')}
-                </button>
-              </div>
+              <RunContents contents={contents} picked={picked} setPicked={setPicked} busy={busy}
+                onOpenFolder={() => { setMessage(null); api.openTrashRun(pairId, replica, r.id).catch(fail); }}
+                onRestore={(paths) => void restore(r.id, paths, false)} />
             )}
           </section>
         ))
@@ -176,5 +155,46 @@ export default function Trash({ pairId, pairName, replica, diskName, back, navig
         </Modal>
       )}
     </main>
+  );
+}
+
+/** The open run's recorded files with checkboxes, the unrecorded ones, and Restore selected. */
+function RunContents({ contents, picked, setPicked, busy, onOpenFolder, onRestore }: {
+  contents: TrashRunContents;
+  picked: Set<string>;
+  setPicked: Dispatch<SetStateAction<Set<string>>>;
+  busy: boolean;
+  onOpenFolder: () => void;
+  onRestore: (paths: string[]) => void;
+}) {
+  const { t, lang } = useT();
+  const toggle = (path: string, checked: boolean) => setPicked((prev) => {
+    const next = new Set(prev);
+    if (checked) next.add(path); else next.delete(path);
+    return next;
+  });
+  return (
+    <div>
+      <ul>
+        {contents.items.map((i) => (
+          <li key={i.path}>
+            <label className="row" style={{ flexDirection: 'row' }}>
+              <input type="checkbox" aria-label={i.path} checked={picked.has(i.path)}
+                onChange={(e) => toggle(i.path, e.target.checked)} />
+              {i.path} <span className="muted">· {t(i.reason === 'deleted' ? 'trash.reason.deleted' : 'trash.reason.replaced')} · {formatBytes(lang, i.size)}</span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      {contents.unrecorded.length > 0 && (
+        <p className="muted">
+          {t('trash.unrecorded')}: {contents.unrecorded.join(', ')}{' '}
+          <button className="link" onClick={onOpenFolder}>{t('trash.openFolder')}</button>
+        </p>
+      )}
+      <button disabled={busy || picked.size === 0} onClick={() => onRestore([...picked])}>
+        {t('trash.restoreSelected')}
+      </button>
+    </div>
   );
 }
