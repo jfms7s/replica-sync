@@ -23,7 +23,7 @@ permissions: {}
 
 env:
   # The release body, and the `notes` of latest.json.
-  RELEASE_NOTES: "Installers for Windows (setup .exe) and Linux (.AppImage). Installed copies update themselves from the latest published release. The Windows installer is not code-signed: in SmartScreen choose More info → Run anyway. See the README."
+  RELEASE_NOTES: "Installers for Windows (setup .exe) and Linux (.AppImage). Installed copies update themselves from the latest published release. The Windows installer is not code-signed: in SmartScreen choose More info → Run anyway. If you installed an older .msi, uninstall it before running the setup .exe. See the README."
 
 jobs:
   # Runs first, read-only: nothing with a write token or a secret starts until it passes.
