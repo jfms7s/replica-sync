@@ -11,7 +11,10 @@ pub enum SkipReason {
     FileVsFolder,
     CaseCollision,
     NotRegularFile,
-    Unreadable { side: SideKind, detail: String },
+    Unreadable {
+        side: SideKind,
+        detail: String,
+    },
     DeletedSinceScan,
     ChangedSincePreview,
     BackOnSource,
@@ -19,6 +22,8 @@ pub enum SkipReason {
     NoLongerInReplica,
     FolderNotEmpty,
     ReservedName,
+    /// A source name the replica's filesystem can't hold (Windows rules).
+    NameNotAllowed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -66,6 +71,7 @@ impl SkipReason {
             SkipReason::NoLongerInReplica => "noLongerInReplica",
             SkipReason::FolderNotEmpty => "folderNotEmpty",
             SkipReason::ReservedName => "reservedName",
+            SkipReason::NameNotAllowed => "nameNotAllowed",
         }
     }
 }
@@ -118,6 +124,7 @@ fn all_skip() -> Vec<SkipReason> {
         SkipReason::NoLongerInReplica,
         SkipReason::FolderNotEmpty,
         SkipReason::ReservedName,
+        SkipReason::NameNotAllowed,
     ]
 }
 
@@ -177,9 +184,10 @@ mod tests {
             SkipReason::NoLongerInReplica => 9,
             SkipReason::FolderNotEmpty => 10,
             SkipReason::ReservedName => 11,
+            SkipReason::NameNotAllowed => 12,
         }
     }
-    const SKIP_VARIANTS: usize = 12;
+    const SKIP_VARIANTS: usize = 13;
 
     fn fail_sample_index(r: &FailReason) -> usize {
         match r {
@@ -252,7 +260,7 @@ mod tests {
     #[test]
     fn reason_codes_list_every_code_once_with_its_family() {
         let codes = reason_codes();
-        assert_eq!(codes.len(), 12 + 8 + 5);
+        assert_eq!(codes.len(), 13 + 8 + 5);
         assert!(codes.contains(&"skip.changedSincePreview".to_string()));
         assert!(codes.contains(&"fail.interrupted".to_string()));
         assert!(codes.contains(&"stop.sourceDisconnected".to_string()));

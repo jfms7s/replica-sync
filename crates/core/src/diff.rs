@@ -2,7 +2,7 @@
 
 use crate::model::{
     Change, Entry, Kind, MoveKind, Problem, ProblemKind, RelPath, SideKind, Snapshot,
-    newer_beyond_tolerance, times_match,
+    newer_beyond_tolerance, replica_can_hold, times_match,
 };
 use crate::reason::SkipReason;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -66,6 +66,21 @@ impl Blocks {
             {
                 self.add(k.clone(), s.rel.clone(), SkipReason::FileVsFolder);
             }
+        }
+    }
+
+    /// Source entries whose own name a Windows filesystem refuses (only when the
+    /// replica is case-insensitive); the block covers everything below them.
+    fn add_names_the_replica_cannot_hold(&mut self, source: &Snapshot, case: CaseMode) {
+        if case != CaseMode::Insensitive {
+            return;
+        }
+        for e in source
+            .entries
+            .iter()
+            .filter(|e| !replica_can_hold(e.rel.name()))
+        {
+            self.add(case.key(&e.rel), e.rel.clone(), SkipReason::NameNotAllowed);
         }
     }
 
@@ -142,6 +157,7 @@ fn build_blocks(
         }
     }
     blocks.add_links_and_conflicts(src, rep);
+    blocks.add_names_the_replica_cannot_hold(source, case);
     blocks
 }
 
@@ -297,6 +313,79 @@ mod tests {
         let mut out = diff(&snap(src), &snap(rep), CaseMode::Sensitive);
         out.sort_by(|a, b| a.path().cmp(b.path()));
         out
+    }
+
+    fn d_ci(src: Vec<Entry>, rep: Vec<Entry>) -> Vec<Change> {
+        let mut out = diff(&snap(src), &snap(rep), CaseMode::Insensitive);
+        out.sort_by(|a, b| a.path().cmp(b.path()));
+        out
+    }
+
+    #[test]
+    fn final_sigma_and_sigma_are_one_name_so_it_is_a_case_only_move() {
+        let out = d_ci(vec![file("ας.txt", 1, T0)], vec![file("ασ.txt", 1, T0)]);
+        assert_eq!(
+            out,
+            vec![Change::Move {
+                from: rel("ασ.txt"),
+                to: rel("ας.txt"),
+                kind: MoveKind::File {
+                    size: 1,
+                    mtime_ns: ns(T0)
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_name_windows_refuses_is_skipped_on_a_case_insensitive_replica() {
+        // `:` can't be in a RelPath on Windows (a Windows source can't hold it), so
+        // `a:b.txt` is checked on Unix only; `?` is refused everywhere.
+        let names: &[&str] = if cfg!(windows) {
+            &["what?.jpg"]
+        } else {
+            &["what?.jpg", "a:b.txt"]
+        };
+        for &name in names {
+            let out = d_ci(vec![file(name, 1, T0)], vec![]);
+            assert_eq!(
+                out,
+                vec![Change::Skipped {
+                    path: rel(name),
+                    reason: SkipReason::NameNotAllowed
+                }]
+            );
+            let out = d(vec![file(name, 1, T0)], vec![]);
+            assert!(matches!(out.as_slice(), [Change::Create { .. }]), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_refused_name_blocks_its_subtree() {
+        let out = d_ci(
+            vec![
+                dir("aux"),
+                file("aux/ok.txt", 1, T0),
+                dir("aux/deep"),
+                file("aux/deep/x.txt", 1, T0),
+                file("fine.txt", 1, T0),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            out,
+            vec![
+                Change::Skipped {
+                    path: rel("aux"),
+                    reason: SkipReason::NameNotAllowed
+                },
+                Change::Create {
+                    path: rel("fine.txt"),
+                    size: 1,
+                    mtime_ns: ns(T0)
+                },
+            ]
+        );
     }
 
     #[test]
