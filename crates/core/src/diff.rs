@@ -339,16 +339,25 @@ mod tests {
 
     #[test]
     fn a_name_windows_refuses_is_skipped_on_a_case_insensitive_replica() {
-        let out = d_ci(vec![file("a:b.txt", 1, T0)], vec![]);
-        assert_eq!(
-            out,
-            vec![Change::Skipped {
-                path: rel("a:b.txt"),
-                reason: SkipReason::NameNotAllowed
-            }]
-        );
-        let out = d(vec![file("a:b.txt", 1, T0)], vec![]);
-        assert!(matches!(out.as_slice(), [Change::Create { .. }]), "{out:?}");
+        // `:` can't be in a RelPath on Windows (a Windows source can't hold it), so
+        // `a:b.txt` is checked on Unix only; `?` is refused everywhere.
+        let names: &[&str] = if cfg!(windows) {
+            &["what?.jpg"]
+        } else {
+            &["what?.jpg", "a:b.txt"]
+        };
+        for &name in names {
+            let out = d_ci(vec![file(name, 1, T0)], vec![]);
+            assert_eq!(
+                out,
+                vec![Change::Skipped {
+                    path: rel(name),
+                    reason: SkipReason::NameNotAllowed
+                }]
+            );
+            let out = d(vec![file(name, 1, T0)], vec![]);
+            assert!(matches!(out.as_slice(), [Change::Create { .. }]), "{out:?}");
+        }
     }
 
     #[test]
