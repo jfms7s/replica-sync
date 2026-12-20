@@ -44,6 +44,9 @@ pub fn skip_text(r: &SkipReason) -> String {
         SkipReason::ReservedName => {
             "uses a name replica-sync reserves for its temporary files".into()
         }
+        SkipReason::NameNotAllowed => {
+            "name not allowed on the backup drive (Windows/exFAT can't hold it)".into()
+        }
         SkipReason::Unreadable {
             side: SideKind::Source,
             detail,
@@ -523,6 +526,10 @@ mod tests {
             (
                 SkipReason::ReservedName,
                 "uses a name replica-sync reserves for its temporary files",
+            ),
+            (
+                SkipReason::NameNotAllowed,
+                "name not allowed on the backup drive (Windows/exFAT can't hold it)",
             ),
             (
                 unreadable(SideKind::Source),

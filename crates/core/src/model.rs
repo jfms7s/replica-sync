@@ -123,9 +123,47 @@ impl RelPath {
     }
 }
 
-/// Case folding used to compare names on case-insensitive drives.
+/// Case folding used to compare names on case-insensitive drives. NTFS and
+/// exFAT compare through a per-character upcase table, so each character is
+/// upper-cased on its own, and kept as is when that would give several
+/// characters (`ß` -> `SS`). This makes `ς` and `σ` one name, as there.
 pub fn fold(s: &str) -> String {
-    s.to_lowercase()
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+const FORBIDDEN_NAME_CHARS: &str = "<>:\"/\\|?*";
+const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+
+/// True when `stem` (the name before its first dot) is a Windows device name.
+fn is_device_name(stem: &str) -> bool {
+    let stem = stem.trim_end_matches(' ').to_uppercase();
+    if DEVICE_NAMES.contains(&stem.as_str()) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    matches!(prefix.as_str(), "COM" | "LPT")
+        && matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³'))
+        && chars.next().is_none()
+}
+
+/// Whether a Windows filesystem (NTFS, exFAT) can hold a file or folder with
+/// this one path component as its name.
+pub fn replica_can_hold(name: &str) -> bool {
+    let bad_char = |c: char| FORBIDDEN_NAME_CHARS.contains(c) || c < ' ';
+    let stem = name.split('.').next().unwrap_or(name);
+    !name.is_empty()
+        && !name.contains(bad_char)
+        && !name.ends_with(['.', ' '])
+        && !is_device_name(stem)
 }
 
 /// Whether the replica's filesystem treats `A.jpg` and `a.jpg` as one name.
@@ -339,10 +377,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fold_makes_final_sigma_and_sigma_one_name() {
+        let key = |s: &str| CaseMode::Insensitive.key(&RelPath::new(s).unwrap());
+        assert_eq!(key("ας.txt"), key("ασ.txt"));
+        assert_eq!(key("ΑΣ.txt"), key("ας.txt"));
+    }
+
+    #[test]
+    fn fold_keeps_one_char_per_char_and_folds_ascii() {
+        assert_eq!(fold("İ").chars().count(), 1);
+        assert_eq!(fold("ß").chars().count(), 1);
+        assert_eq!(fold("Dir/Photo.JPG"), fold("dir/photo.jpg"));
+    }
+
+    #[test]
+    fn replica_can_hold_rejects_device_names_with_or_without_extension() {
+        for n in [
+            "CON",
+            "con",
+            "Aux.txt",
+            "nul.tar.gz",
+            "PRN",
+            "COM1",
+            "lpt9.log",
+            "COM¹",
+            "LPT³.x",
+        ] {
+            assert!(!replica_can_hold(n), "{n}");
+        }
+        for n in [
+            "CONSOLE.txt",
+            "COM0",
+            "COM10",
+            "COM",
+            "auxiliary",
+            "x.con",
+            "a.aux",
+        ] {
+            assert!(replica_can_hold(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn replica_can_hold_rejects_trailing_dot_or_space_and_bad_chars() {
+        for n in [
+            "a.", "a ", "..a.", "a<b", "a>b", "a:b", "a\"b", "a\\b", "a|b", "a?b", "a*b", "a\tb",
+            "a\u{1f}b", "a\0b",
+        ] {
+            assert!(!replica_can_hold(n), "{n:?}");
+        }
+        for n in ["report.txt", ".hidden", "a b", "Ünï.txt", "a-b_c (1).md"] {
+            assert!(replica_can_hold(n), "{n:?}");
+        }
+    }
+
+    #[test]
     fn case_mode_key_folds_only_when_insensitive() {
         let p = RelPath::new("A/B.jpg").unwrap();
         assert_eq!(CaseMode::Sensitive.key(&p), "A/B.jpg");
-        assert_eq!(CaseMode::Insensitive.key(&p), "a/b.jpg");
+        assert_eq!(CaseMode::Insensitive.key(&p), "A/B.JPG");
         assert_eq!(
             CaseMode::Insensitive.key(&p),
             CaseMode::Insensitive.key(&RelPath::new("a/b.JPG").unwrap())

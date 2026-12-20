@@ -45,6 +45,7 @@
     "skip.noLongerInReplica",
     "skip.folderNotEmpty",
     "skip.reservedName",
+    "skip.nameNotAllowed",
     "fail.inUse",
     "fail.permissionDenied",
     "fail.changedDuringCopy",
