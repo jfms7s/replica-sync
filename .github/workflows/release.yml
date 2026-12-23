@@ -142,7 +142,7 @@ jobs:
       # updater artifacts without the private key. The installers are the same files; `sign`
       # signs them. A path, not inline JSON, so no shell on Windows has to quote it; tauri-action
       # and the CLI both read it relative to `app`.
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         id: build
         with:
           projectPath: app
@@ -356,7 +356,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
         working-directory: app
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         id: build
         with:
           projectPath: app
