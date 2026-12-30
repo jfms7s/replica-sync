@@ -32,10 +32,10 @@ exclude_re = [
   # root_devs, keep_attributes and the Windows and other-OS `mod durable`).
   # LINE NUMBERS: after editing execute.rs or trash.rs, check these still match
   # only non-Linux code (`cargo mutants --list`, README "Mutation testing").
-  'crates/core/src/execute\.rs:(239|250|532|959|961|962|965):',
-  'crates/core/src/execute\.rs:(1326|1335|1343|1348|1356|1395|1401|1473|1475):',
-  'crates/core/src/execute\.rs:(1514|1518|1526|1530|1539|1545):',
-  'crates/core/src/trash\.rs:304:',
+  'crates/core/src/execute\.rs:(239|250|461|1134|1136|1137|1140):',
+  'crates/core/src/execute\.rs:(1501|1510|1518|1523|1531|1570|1576|1648|1650):',
+  'crates/core/src/execute\.rs:(1689|1693|1701|1705|1714|1720):',
+  'crates/core/src/trash\.rs:315:',
 ]
 
 additional_cargo_test_args = ["--", "--skip", "200k_changes"]
