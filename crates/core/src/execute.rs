@@ -3100,6 +3100,73 @@ mod apply_tests {
         assert!(no_temp_files(&f.rep));
     }
 
+    /// Applies a planned move of `old/a.txt` to `new/a.txt` after `change` was
+    /// made to the file at its new place on the source.
+    fn assert_move_skipped_after(change: impl FnOnce(&Path)) {
+        let f = fixture();
+        write_file(&f.src, "new/a.txt", b"aaaa", T0);
+        write_file(&f.rep, "old/a.txt", b"aaaa", T0);
+        // A file that stays in `old` keeps this a file move, not a folder rename.
+        write_file(&f.src, "old/keep.txt", b"k", T0);
+        write_file(&f.rep, "old/keep.txt", b"k", T0);
+        let plan = plan_for(&f.src, &f.rep);
+        let id = plan
+            .changes
+            .iter()
+            .find(|i| {
+                matches!(
+                    i.change,
+                    Change::Move {
+                        kind: MoveKind::File { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("a file move was planned")
+            .id;
+        change(&f.src);
+        let report = run_with(
+            &f,
+            &plan,
+            &HashSet::from([id]),
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert_eq!(
+            report.results[0].outcome,
+            Outcome::Skipped(SkipReason::ChangedSincePreview)
+        );
+        assert_eq!(report.failed(), 0);
+        assert_eq!(fs::read(f.rep.join("old/a.txt")).unwrap(), b"aaaa");
+        assert!(!f.rep.join("new").exists());
+    }
+
+    #[test]
+    fn a_move_is_skipped_when_the_new_file_changed_size_or_time_or_is_gone() {
+        // One at a time: either alone must be enough.
+        assert_move_skipped_after(|src| write_file(src, "new/a.txt", b"longer", T0));
+        assert_move_skipped_after(|src| write_file(src, "new/a.txt", b"bbbb", T0 - 60));
+        assert_move_skipped_after(|src| fs::remove_file(src.join("new/a.txt")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_devs_are_the_devices_of_the_source_and_the_replica() {
+        use std::os::unix::fs::MetadataExt;
+        let f = fixture();
+        let replica = ReplicaRoot::new(&f.rep).unwrap();
+        let control = Control::default();
+        let ctx = ExecContext {
+            source_root: &f.src,
+            replica: &replica,
+            control: &control,
+            trash_stamp: "2026-10-07_120000".into(),
+            drive_check: None,
+        };
+        let dev = |p: &Path| fs::metadata(p).unwrap().dev();
+        assert_eq!(root_devs(&ctx), Some((dev(&f.src), dev(&f.rep))));
+    }
+
     #[cfg(unix)]
     #[test]
     fn open_no_follow_refuses_a_link() {
@@ -3109,6 +3176,8 @@ mod apply_tests {
         assert!(open_no_follow(&d.path().join("real")).is_ok());
         let e = open_no_follow(&d.path().join("link")).unwrap_err();
         assert!(is_link_refused(&e), "{e:?}");
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!is_link_refused(&denied), "{denied:?}");
     }
 
     #[test]
