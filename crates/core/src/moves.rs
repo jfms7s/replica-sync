@@ -851,6 +851,45 @@ mod tests {
     }
 
     #[test]
+    fn a_subfolder_missing_from_the_new_place_prevents_the_collapse() {
+        let out = pipeline(
+            vec![dir("New"), file("New/a.jpg", 10, T0)],
+            vec![dir("Old"), dir("Old/empty"), file("Old/a.jpg", 10, T0)],
+        );
+        assert!(
+            !out.iter().any(|c| matches!(
+                c,
+                Change::Move {
+                    kind: MoveKind::Dir { .. },
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+    }
+
+    /// The diff plans a MkDir for an empty source folder; the rename of the
+    /// folder above it already brings it along.
+    #[test]
+    fn a_collapsed_rename_leaves_no_mkdir_for_its_subfolders() {
+        let out = pipeline(
+            vec![dir("New"), dir("New/empty"), file("New/a.jpg", 10, T0)],
+            vec![dir("Old"), dir("Old/empty"), file("Old/a.jpg", 10, T0)],
+        );
+        assert_eq!(
+            out,
+            vec![Change::Move {
+                from: rel("Old"),
+                to: rel("New"),
+                kind: MoveKind::Dir {
+                    files: 1,
+                    bytes: 10
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn collapses_at_the_highest_folder_that_fully_moved() {
         let out = pipeline(
             vec![dir("New"), dir("New/Trip"), file("New/Trip/a.jpg", 10, T0)],
