@@ -14,16 +14,6 @@ exclude_globs = [
 ]
 
 exclude_re = [
-  # Test isolation: these mutants let a trash run id such as "../.." through,
-  # and the test `empty_run_deletes_permanently_and_rejects_bad_ids` then calls
-  # `remove_dir_all` on `<tempdir>/.sync-trash/../..`, which is the parent of
-  # the test's temp folder: all of TMPDIR (/tmp in CI), including the other
-  # mutants' build copies. Never run them.
-  'replace valid_run_id -> bool with true',
-  'replace && with \|\| in valid_run_id',
-  'replace == with != in valid_run_id',
-  'delete ! in run_dir',
-
   # Test helpers: `mod batch_tests` is `#[cfg(all(test, ...))]`, which
   # cargo-mutants does not read as test code.
   'batch_tests::',

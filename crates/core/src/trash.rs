@@ -1239,11 +1239,14 @@ mod tests {
     #[test]
     fn empty_run_deletes_permanently_and_rejects_bad_ids() {
         let d = tempfile::tempdir().unwrap();
-        write_file(d.path(), "x.txt", b"abc", T0);
-        trash_one(d.path(), "x.txt", TrashReason::Deleted);
-        assert!(empty_run(d.path(), "../..").is_err());
-        empty_run(d.path(), STAMP).unwrap();
-        assert!(list_runs(d.path()).unwrap().is_empty());
+        // Two levels down: if "../.." ever got through, what it deletes is
+        // still inside this test's own temp folder.
+        let replica = d.path().join("a").join("replica");
+        write_file(&replica, "x.txt", b"abc", T0);
+        trash_one(&replica, "x.txt", TrashReason::Deleted);
+        assert!(empty_run(&replica, "../..").is_err());
+        empty_run(&replica, STAMP).unwrap();
+        assert!(list_runs(&replica).unwrap().is_empty());
     }
 
     #[test]
@@ -1432,6 +1435,16 @@ mod tests {
         assert_eq!(bad.kind(), io::ErrorKind::InvalidInput);
         let unknown = files_dir(d.path(), "2020-01-01_000000").unwrap_err();
         assert_eq!(unknown.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn files_dir_refuses_a_run_whose_files_entry_is_not_a_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().join(TRASH_DIR).join(STAMP);
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(FILES_DIR), b"not a folder").unwrap();
+        let e = files_dir(d.path(), STAMP).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
     fn is_run_link_err(e: &io::Error) -> bool {
