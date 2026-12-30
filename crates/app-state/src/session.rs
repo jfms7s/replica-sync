@@ -2388,6 +2388,25 @@ mod tests {
     }
 
     #[test]
+    fn saving_or_deleting_a_pair_drops_only_that_pairs_preview() {
+        let mut w = world();
+        let photos = w.id.clone();
+        let docs = w.sneak_in_docs(&["diskE/Docs"]);
+
+        w.scan();
+        w.rename(&docs, "Papers").unwrap();
+        assert!(w.s.current().is_ok(), "another pair's preview stays");
+        w.rename(&photos, "Pictures").unwrap();
+        assert!(w.s.current().is_err(), "the edited pair's preview goes");
+
+        w.scan();
+        w.s.delete_pair(&docs).unwrap();
+        assert!(w.s.current().is_ok(), "another pair's preview stays");
+        w.s.delete_pair(&photos).unwrap();
+        assert!(w.s.current().is_err(), "the deleted pair's preview goes");
+    }
+
+    #[test]
     fn a_pair_overlapping_another_in_the_store_can_be_deleted() {
         let mut w = world();
         let docs = w.sneak_in_docs(&["diskB/Backup/Docs"]);
