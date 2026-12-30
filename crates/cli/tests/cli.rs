@@ -48,6 +48,43 @@ fn apply_without_yes_exits_2_and_changes_nothing() {
     assert_eq!(snapshot(&r), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn apply_with_a_failed_copy_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let (s, r) = (t.path().join("s"), t.path().join("r"));
+    fs::create_dir_all(&s).unwrap();
+    fs::create_dir_all(&r).unwrap();
+    let locked = s.join("locked.txt");
+    fs::write(&locked, b"x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        fs::File::open(&locked).is_err(),
+        "permission tests must not run as root (permissions are not enforced)"
+    );
+    let out = cli(&[&"apply", &s, &r, &"--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!r.join("locked.txt").exists());
+}
+
+#[test]
+fn plan_summary_prints_no_plan_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let (s, r) = (t.path().join("s"), t.path().join("r"));
+    fs::create_dir_all(&s).unwrap();
+    fs::create_dir_all(&r).unwrap();
+    fs::write(s.join("new.txt"), b"n").unwrap();
+    let full = cli(&[&"plan", &s, &r]);
+    assert!(full.status.success(), "{full:?}");
+    assert!(String::from_utf8_lossy(&full.stdout).contains("new.txt"));
+    let summary = cli(&[&"plan", &s, &r, &"--summary"]);
+    assert!(summary.status.success(), "{summary:?}");
+    let stdout = String::from_utf8_lossy(&summary.stdout);
+    assert!(stdout.contains("plan: "), "{stdout}");
+    assert!(!stdout.contains("new.txt"), "{stdout}");
+}
+
 #[test]
 fn plan_refuses_nested_roots_before_writing_anything() {
     let t = tempfile::tempdir().unwrap();
